@@ -2,6 +2,435 @@
 
 <!-- version list -->
 
+## v1.19.1 (2026-12-07)
+
+### Bug Fixes
+
+- **adapter-client**: Cut off only reads at the request limit and report the cut as request_limit
+  ([`d0d16f7`](https://github.com/marcinpsk/netbox-nso-plugin/commit/d0d16f7d3332f5e563519703a0a16e141399c945))
+
+- **adapter-client**: Cut off the settlement reads that are sent as a POST
+  ([`37915b5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/37915b51a68f37d515be48fe3cfff64e4255d4f4))
+
+- **adapter-client**: End an adapter request that is still in flight at its request limit
+  ([`0357319`](https://github.com/marcinpsk/netbox-nso-plugin/commit/035731996ca74a066827535f720fac2f20f3f029))
+
+- **adapter-client**: Refuse an answer that completes after the request limit
+  ([`a2a2f7c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/a2a2f7c2bb53f015a5117d4df709d57d09ae6c39))
+
+- **delivery**: Check the send cutoff again when the send thread starts
+  ([`63666ff`](https://github.com/marcinpsk/netbox-nso-plugin/commit/63666ff1d58d29047802658107772ff46f10f2f1))
+
+- **delivery**: Measure the send-thread bound at the call, from an absolute cutoff
+  ([`2e5cd16`](https://github.com/marcinpsk/netbox-nso-plugin/commit/2e5cd16b86a3e11443da33b078fac74ca38c708c))
+
+- **drain**: Give drain_key an absolute deadline
+  ([`8509ddc`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8509ddc928ccfa127a4d8ef63f4e0635d47d902a))
+
+- **drain**: Give push_now an absolute deadline too
+  ([`c81e35e`](https://github.com/marcinpsk/netbox-nso-plugin/commit/c81e35e0413670afd897536d3ffae97ea6a3a879))
+
+- **drain**: Keep a lock skip for a key past the candidate window
+  ([`05f8247`](https://github.com/marcinpsk/netbox-nso-plugin/commit/05f8247e53ca79efb9009d0298b162d0c86786ea))
+
+- **drain**: Keep a lock skip while its key still owes a send
+  ([`54bbc2b`](https://github.com/marcinpsk/netbox-nso-plugin/commit/54bbc2bc7d241a307576034f3d34bf27789ebc7a))
+
+- **drain**: Keep a lock skip while its key still owes a send
+  ([`9e374d4`](https://github.com/marcinpsk/netbox-nso-plugin/commit/9e374d4465082f3d9b2c7963bf8894cde3307a12))
+
+- **drain**: Keep the interrupted key in the rotation also during its fallback stamp
+  ([`186fe49`](https://github.com/marcinpsk/netbox-nso-plugin/commit/186fe49e93972c3ee27de91fb0e80c5ceab55bf1))
+
+- **drain**: Measure the send budget after the pre-send revocation scan
+  ([`5603ca9`](https://github.com/marcinpsk/netbox-nso-plugin/commit/5603ca9a54c1ec21d51a55abc801e37b3b622ab6))
+
+- **drain**: Move the compaction rotation past keys that discovery reads
+  ([`1cd3b24`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1cd3b24223db6beda5f9381f910bc60e3cb1cf16))
+
+- **drain**: Order a key whose claim the run's timeout interrupts as attempted
+  ([`b2299ec`](https://github.com/marcinpsk/netbox-nso-plugin/commit/b2299ecf10102e55c2f31ce5b143681519601412))
+
+- **drain**: Read skip retention in one statement
+  ([`fa1a52c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/fa1a52cd2335cf82e7e9b4ab07f662691a0b0a84))
+
+- **drain**: Rotate a key whose fallback stamp failed for any reason
+  ([`44cf3eb`](https://github.com/marcinpsk/netbox-nso-plugin/commit/44cf3eb729fa992d4daf20d00989936456ad85d7))
+
+- **drain**: Rotate compaction past a key whose lock wait ends its share
+  ([`53bf54a`](https://github.com/marcinpsk/netbox-nso-plugin/commit/53bf54a3dcb8fb882d3b88912a4d6331c24a790f))
+
+- **drain**: Rotate lock-skipped keys past the batch limit and after a failed restamp
+  ([`5c8aad7`](https://github.com/marcinpsk/netbox-nso-plugin/commit/5c8aad7dd1ad20e5c91c052b31f065d326b3b729))
+
+- **drain**: Start the send deadline before the deployment admission
+  ([`50e80f7`](https://github.com/marcinpsk/netbox-nso-plugin/commit/50e80f793b2b87f0404abee7f1a564f9e3f5948a))
+
+- **jobs**: Bound lock waits, feed reads and pass shares in system jobs
+  ([`20be0ce`](https://github.com/marcinpsk/netbox-nso-plugin/commit/20be0cec7c986812fc8117f093af9bbcf15479f1))
+
+- **jobs**: Bound the inventory read and keep timeout unwinding free of writes
+  ([`58b3b08`](https://github.com/marcinpsk/netbox-nso-plugin/commit/58b3b085c34745d0057bdfb69c35762c59ee1d79))
+
+- **jobs**: Check the pruning deadline before each candidate
+  ([`8fbf8b8`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8fbf8b8df42a9019884572f2e8acf9d968b3eab2))
+
+- **jobs**: Drain the outbox when the inventory read reaches its cutoff
+  ([`a1ae796`](https://github.com/marcinpsk/netbox-nso-plugin/commit/a1ae796bc5e1f23b201b04d76a94d87fe9c34767))
+
+- **jobs**: End a run at RQ's timeout even under a broad handler
+  ([`ea54bb1`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ea54bb185eeb0a6bee7ad3446168d218d39ca8c8))
+
+- **jobs**: End a run whose timeout a handler caught, and record its rotations
+  ([`80c65e5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/80c65e53e440848c5fec031ae42ba05a797656cc))
+
+- **jobs**: End advisory lock waits at the pass deadline too
+  ([`77d776b`](https://github.com/marcinpsk/netbox-nso-plugin/commit/77d776bd604fe5827d2d03aa9910def3a23332e7))
+
+- **jobs**: End the link repair's adapter requests at its cutoff
+  ([`5f2a6c7`](https://github.com/marcinpsk/netbox-nso-plugin/commit/5f2a6c7c074e206d4be041a619445a6b3516fe13))
+
+- **jobs**: Give started settlement polls a feed grace and skip lock-timed-out rows
+  ([`9cebc10`](https://github.com/marcinpsk/netbox-nso-plugin/commit/9cebc10333a2bfdf9a3f5c2a025986433a30e14a))
+
+- **jobs**: Keep each lock skip in the carried rotation when it occurs
+  ([`bbed257`](https://github.com/marcinpsk/netbox-nso-plugin/commit/bbed257688af5354489b28c89ca6ace91335c67b))
+
+- **jobs**: Keep every plugin system job inside its RQ timeout
+  ([`0863df2`](https://github.com/marcinpsk/netbox-nso-plugin/commit/0863df23fb9433d4d18f21e3cd68a214176c6f8d))
+
+- **jobs**: Keep every rotation and each pass's share when a run overruns
+  ([`ed75c79`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ed75c7976f854bd8eadc23e9d690dd49c2015f4b))
+
+- **jobs**: Keep the outbox sends' time from held compaction candidates and held keys
+  ([`3f0189d`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3f0189d314bf2f0c80bb26a4363c5254480ec1de))
+
+- **jobs**: Read the inventory on the job thread under its request limit
+  ([`e210722`](https://github.com/marcinpsk/netbox-nso-plugin/commit/e2107228d08485809ba2f7faabc0a85271e3fac7))
+
+- **jobs**: Record the rotations inside the timeout handler
+  ([`cb18153`](https://github.com/marcinpsk/netbox-nso-plugin/commit/cb18153280316947954750cd535439b9442a583d))
+
+- **jobs**: Repeat RQ's timeout alarm until the run ends
+  ([`cef43c7`](https://github.com/marcinpsk/netbox-nso-plugin/commit/cef43c7eec0af52309155e861d35472a2ffe7bbd))
+
+- **jobs**: Resolve the adapter settings before the inventory worker starts
+  ([`7c2a039`](https://github.com/marcinpsk/netbox-nso-plugin/commit/7c2a039b07436bf3dd423c22dda59efe7a1a7a57))
+
+- **jobs**: Run the settlement sweep when no snapshot budget is left
+  ([`52a9268`](https://github.com/marcinpsk/netbox-nso-plugin/commit/52a9268949b8db95efe50fc39160290b0de007fc))
+
+- **jobs**: Run the settlement sweep when the inventory read reaches its cutoff
+  ([`4001c2a`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4001c2aeeb173322aa90f698a6fd91dc60c659a6))
+
+- **jobs**: Skip a lock-timed-out row in capped link repairs too
+  ([`1c59171`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1c591713829ad592f30eeb2d5a060dadc42e9434))
+
+- **jobs**: Stop compaction candidate discovery at the run deadline
+  ([`9efca7f`](https://github.com/marcinpsk/netbox-nso-plugin/commit/9efca7fbb760326da6722f912735b37f5c179328))
+
+- **jobs**: Stop outbox compaction at the run deadline
+  ([`38d473e`](https://github.com/marcinpsk/netbox-nso-plugin/commit/38d473e09e034dd9e86d3de358c985b535609f6f))
+
+- **jobs**: Stop starting adapter requests at a hard run limit; reserve a repair share
+  ([`fc4489f`](https://github.com/marcinpsk/netbox-nso-plugin/commit/fc4489f22fd57d1de1468d7f80f7d18a9ff08b8b))
+
+- **middleware**: Match plugin paths under NetBox's BASE_PATH
+  ([`8802e5f`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8802e5f317034c8d606b6686e74b42196105346b))
+
+- **models**: Keep a stale full save from restoring the adapter link error
+  ([`262b04e`](https://github.com/marcinpsk/netbox-nso-plugin/commit/262b04e554adff104139de4f84a5902f9e481fb2))
+
+- **opengrep**: Report a rotation save in a finally block after an else clause
+  ([`0cd02dd`](https://github.com/marcinpsk/netbox-nso-plugin/commit/0cd02dda500272fb1000f99a170d09949699b077))
+
+- **provision**: Keep a held tombstone from ending the fleet sweep
+  ([`66f10a4`](https://github.com/marcinpsk/netbox-nso-plugin/commit/66f10a4c4453bb54620ae52c097181e0b99f3534))
+
+- **provisioning**: Rotate the tombstone sweep past an attempt whose lock wait timed out
+  ([`a4590ae`](https://github.com/marcinpsk/netbox-nso-plugin/commit/a4590ae2bf744c46700dd03a10ebd6ee03f8a9a6))
+
+- **renderer-audit**: End a repair send's lock waits at the audit deadline
+  ([`848a01c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/848a01cdf59656e55c4303d8f48837d149381145))
+
+- **renderer-audit**: Keep the two-minute send limit for each repair drain
+  ([`6e0d0ed`](https://github.com/marcinpsk/netbox-nso-plugin/commit/6e0d0ed293de642dabb55224ee5fb9d7ddd62420))
+
+- **retention**: Stop the batch before a record when the request limit has passed
+  ([`f9d3bae`](https://github.com/marcinpsk/netbox-nso-plugin/commit/f9d3baec49602b8ed64e4c0f630f3eb700428e4a))
+
+- **settlement**: Commit one new carrier before the deadline stops a pass
+  ([`c4abf40`](https://github.com/marcinpsk/netbox-nso-plugin/commit/c4abf40ca667e45fb00b65b61d430578522d1bcd))
+
+- **settlement**: Report a pass whose evidence read stopped at the deadline as not drained
+  ([`8bf1531`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8bf1531c3e22b2a7e3c549c0235e5b646e3639e7))
+
+- **settlement**: Stop the carrier commits at the poll's deadline
+  ([`1bdd7fb`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1bdd7fb88e2aac55aa052b4fd371ed77d11bbaca))
+
+- **signals**: Check the link mapping before a sweep warning takes an attempt
+  ([`17c56ec`](https://github.com/marcinpsk/netbox-nso-plugin/commit/17c56ec17a2cd23105b81acb1754f871e9c8a7ee))
+
+- **signals**: Check the mapping before a later attempt's outcome
+  ([`2b5a773`](https://github.com/marcinpsk/netbox-nso-plugin/commit/2b5a7732186766c095bf3a63be3d8fb0ab84c06a))
+
+- **signals**: Clear the link error from the locked row after a successful attempt
+  ([`c1ee994`](https://github.com/marcinpsk/netbox-nso-plugin/commit/c1ee994c5df3993f7b21025cae2401b0943e5da9))
+
+- **signals**: Compare the whole link mapping before sync-notify
+  ([`ca961bf`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ca961bf839263c5e1cb54f3b994f5bc791331e10))
+
+- **signals**: Confirm a link only for the mapping that it linked
+  ([`80f4420`](https://github.com/marcinpsk/netbox-nso-plugin/commit/80f4420b8b3f5be3308fe523b85e778eff06c5a1))
+
+- **signals**: Confirm a link only for the mapping the attempt linked
+  ([`1d03dc3`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1d03dc3730f34043555e80914d4b70d4eecba073))
+
+- **signals**: Confirm no link whose mapping changed after its control push
+  ([`6f264e5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/6f264e51030a43b3ee9a5f0a2785d253f5ebd02a))
+
+- **signals**: Discard a notify failure for a replaced mapping
+  ([`626fbc8`](https://github.com/marcinpsk/netbox-nso-plugin/commit/626fbc8282410d6276b725aa9ee90f7d36259fd9))
+
+- **signals**: Do not report a link whose row was deleted before the record
+  ([`6ecc299`](https://github.com/marcinpsk/netbox-nso-plugin/commit/6ecc2997bbc5845564e7cd208f1d6269f56d17a3))
+
+- **signals**: Include the adapter source epoch in the link mapping
+  ([`8760690`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8760690a6e5c60b44b8b8cdacdfbd8aa543295c3))
+
+- **signals**: Include the adapter store incarnation in the link mapping
+  ([`3d5fdf8`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3d5fdf87a3dafda951ceccce4adf15a7c020b657))
+
+- **signals**: Include the rekey fence in the link mapping
+  ([`dc720be`](https://github.com/marcinpsk/netbox-nso-plugin/commit/dc720bea855820feef7bb587f01f1a27c0ea11b2))
+
+- **signals**: Keep a later attempt's adapter link outcome
+  ([`615e91d`](https://github.com/marcinpsk/netbox-nso-plugin/commit/615e91d964755826ca14d1292b63dcc018eec739))
+
+- **signals**: Keep the rekey fence of a row a provision took mid-PATCH
+  ([`3a21bc8`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3a21bc80c9bcd10bb444971419ce728f514d6652))
+
+- **signals**: Leave a provisioning row's mapping to the provision
+  ([`72e1105`](https://github.com/marcinpsk/netbox-nso-plugin/commit/72e11058e4c57eebc7af8b8f9835821ea31768d2))
+
+- **signals**: Let an attempt that records no outcome stop blocking earlier ones
+  ([`4937c92`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4937c92072e6d24a1a84dc6b7c1593d23a087e5b))
+
+- **signals**: Let the adapter link attempt that started last record its outcome
+  ([`9a13cc4`](https://github.com/marcinpsk/netbox-nso-plugin/commit/9a13cc4f56c7378b9bd2eb4a17cc499a67e0c305))
+
+- **signals**: Record only the adapter link outcome that the attempt proved
+  ([`a1cb849`](https://github.com/marcinpsk/netbox-nso-plugin/commit/a1cb8496a2756b0f2f29538e21643e48f95da6cc))
+
+- **signals**: Register no device while provisioning owns the row
+  ([`eae5a39`](https://github.com/marcinpsk/netbox-nso-plugin/commit/eae5a3989dd9bf86a0a87940bb8c4b0a85eb9af1))
+
+- **switching**: Refuse an expired preparation before its push attempt
+  ([`dffc532`](https://github.com/marcinpsk/netbox-nso-plugin/commit/dffc5324cf95cefc66c88c6edffc818efc07b40b))
+
+- **sync-cache**: Check a link warning's mapping under the outcome lock
+  ([`0a0b44c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/0a0b44caaffce6845970476bec2478502b74a1ea))
+
+- **sync-cache**: Discard a link warning about a mapping a link replaced
+  ([`03d5a8f`](https://github.com/marcinpsk/netbox-nso-plugin/commit/03d5a8f8b991baa2193a72f7d2c63a38abc69b34))
+
+- **sync-cache**: Drop the scheduled rekey retry and rotate a row the alarm interrupts
+  ([`4795384`](https://github.com/marcinpsk/netbox-nso-plugin/commit/479538424c5b1b13c2531013dd5d77c1a4f68059))
+
+- **sync-cache**: Fence an in-flight link callback when the sweep confirms its own warning
+  ([`f4b8034`](https://github.com/marcinpsk/netbox-nso-plugin/commit/f4b80349eab3f4d1d5287d723f6794117e6f3b75))
+
+- **sync-cache**: Fence the link repair on the full classified mapping
+  ([`271ce84`](https://github.com/marcinpsk/netbox-nso-plugin/commit/271ce846a4ca7aaa4a13c17690e2d700bc279ce6))
+
+- **sync-cache**: Keep the deferral branch and the audit deadline check outside the new handlers
+  ([`81f49d2`](https://github.com/marcinpsk/netbox-nso-plugin/commit/81f49d2b1183039a07a4f1ff02626d59bb430bf8))
+
+- **sync-cache**: Make the rekey retry safe and keep timed-out rows in the rotation
+  ([`34ec112`](https://github.com/marcinpsk/netbox-nso-plugin/commit/34ec112c06b989a040e7678ecf3d685d4acc578b))
+
+- **sync-cache**: Record a lock skip when the fallback attempt stamp times out
+  ([`3c42065`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3c42065bbedde41988041b9e03d17ce4f5869ad1))
+
+- **sync-cache**: Rotate a row whose fallback attempt stamp failed for any reason
+  ([`73fa7e5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/73fa7e57462247b83092fb073074ee8f54d4c14f))
+
+- **sync_cache**: Order the link repair by when the walk last reached a row
+  ([`23f75bb`](https://github.com/marcinpsk/netbox-nso-plugin/commit/23f75bbd6c132967795d007decf4805318d5fb29))
+
+- **sync_cache**: Put a lock-timed-out repair row last in the next tick
+  ([`b4d0fc3`](https://github.com/marcinpsk/netbox-nso-plugin/commit/b4d0fc3cf91fda307ffdda872cc7e2a4015f0166))
+
+- **views**: Confirm a link retry only by the latest attempt's own outcome
+  ([`7678700`](https://github.com/marcinpsk/netbox-nso-plugin/commit/76787003c97dca2bd94970df01e07d041608a53a))
+
+- **views**: Do not ask for a retry when the link's row was deleted
+  ([`5460e67`](https://github.com/marcinpsk/netbox-nso-plugin/commit/5460e675abdba228dab4de2a16446ae69cb0ca68))
+
+- **views**: Report a deleted row for every link retry outcome but success
+  ([`8c6affe`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8c6affe563a6f61f486ea0a3ea942f9908a3fc68))
+
+- **views**: Report a deleted row for every unconfirmed link retry
+  ([`ebd852e`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ebd852ef4b05db53db5c581f8f1c4eddadfc6048))
+
+- **views**: Report a link retry that recorded no outcome as unconfirmed
+  ([`565d806`](https://github.com/marcinpsk/netbox-nso-plugin/commit/565d806b20010b1055dabd25fa53198f7e7a6131))
+
+- **views**: Report the link retry's own attempt, not the row's counters
+  ([`7095887`](https://github.com/marcinpsk/netbox-nso-plugin/commit/70958875a8f67744c1b4c33a5c485422f2043e7b))
+
+- **views**: Say so when a retried link succeeds but its record fails
+  ([`7cc06f7`](https://github.com/marcinpsk/netbox-nso-plugin/commit/7cc06f745f845be4a30c1e81535efef2344480d9))
+
+### Chores
+
+- **ci**: Bump amannn/action-semantic-pull-request
+  ([`ad29d78`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ad29d78d768a7972601afcd972e41a7e56cf1fa6))
+
+- **ci**: Bump astral-sh/setup-uv
+  ([`1ddb0ce`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1ddb0ce2943104358a11eaac64ad6ca4a6d8163d))
+
+- **ci**: Bump the actions group with 2 updates
+  ([`4c0da0b`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4c0da0b992837a3ff65dcc45516829bf91d5ea32))
+
+- **deployment**: Name migration 0049 as the plugin migration head
+  ([`3a47ac5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3a47ac5ad7281575f96c18963ba5412f4686fbdc))
+
+- **deps**: Bump jsdom from 30.1.3 to 31.0.0
+  ([`ff31ded`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ff31deda53b5dab81ef21dc0e8f586dae3bef894))
+
+- **deps**: Bump mkdocs-material
+  ([`1c77220`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1c77220bef392d464145603ef71ab59b8357e3fa))
+
+- **deps**: Bump postgres from 18 to 19 in /.devcontainer
+  ([`cc29543`](https://github.com/marcinpsk/netbox-nso-plugin/commit/cc295439a217ca936ef4cbd5850cad2b3d81b376))
+
+- **deps**: Bump ruff
+  ([`ad4e888`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ad4e8883247b251b63a3197b0ee4ac793404cdd4))
+
+- **deps**: Bump the js-minor-patch group with 2 updates
+  ([`14c9843`](https://github.com/marcinpsk/netbox-nso-plugin/commit/14c9843ee32e3b55cd8b9965d6cea8a33bc558f7))
+
+- **deps**: Bump the python-minor-patch group across 1 directory with 5 updates
+  ([`6d495dc`](https://github.com/marcinpsk/netbox-nso-plugin/commit/6d495dc68178254bb66a41a184cc5d04aab920e7))
+
+- **deps**: Bump vitest
+  ([`4a948c3`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4a948c37b8ff2b8764edaeaf01a9139fda293c7e))
+
+- **opengrep**: Catch a progress stamp in finally after a try with else
+  ([`4e461da`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4e461da5facf1081430f9562aa8e1ba34d915d8b))
+
+- **opengrep**: Flag a direct progress stamp in a finally block
+  ([`4c5e7a8`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4c5e7a8be253327faa89ceeb3d652769e07f63e2))
+
+- **opengrep**: Flag a progress stamp in a finally block of a system-job loop
+  ([`1ef96e6`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1ef96e694737a8fc5b7c9abcf0e947d28235f4fd))
+
+- **opengrep**: Flag a progress stamp in a finally block without an except clause
+  ([`6001b27`](https://github.com/marcinpsk/netbox-nso-plugin/commit/6001b278c159673399e858eb7d46e8bdd7d7a57d))
+
+- **opengrep**: Flag an assigned progress stamp in a finally block
+  ([`ebc49fa`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ebc49fa18880a5338bceae6a2fc8549e726476fc))
+
+- **opengrep**: Match a bare except handler when the try has an else clause
+  ([`05a4ee5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/05a4ee55f5199f7c4febc55d6ff0474413f08608))
+
+- **opengrep**: Report a system job tick that saves its rotation in finally
+  ([`ff05729`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ff05729cef7106a59a234b299a137eecb06167f4))
+
+### Testing
+
+- Give back the session's own lock_timeout after a test
+  ([`fd5b340`](https://github.com/marcinpsk/netbox-nso-plugin/commit/fd5b340e5a3dcb70b065efa213d95bd4988f729d))
+
+- Pin a rejected fallback stamp and the moved lock-timeout reset
+  ([`8c4d43f`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8c4d43fee5f8703eda7061548b60688f521e49a1))
+
+- **adapter-client**: Pin the cutoff of the settlement observation read
+  ([`62a5e54`](https://github.com/marcinpsk/netbox-nso-plugin/commit/62a5e5465b29570592a05cd1b6bf0dd23247f06d))
+
+- **apply**: Expire the preview deadline at the drain audit's clock read
+  ([`632d50d`](https://github.com/marcinpsk/netbox-nso-plugin/commit/632d50d5dc6dc12d9b288ac60e3effe45b023a64))
+
+- **authz**: Pin the session statements of lock_waits_until
+  ([`10ad408`](https://github.com/marcinpsk/netbox-nso-plugin/commit/10ad40844f6c0518c70fe5a9365a1a99a7129723))
+
+- **delivery**: Prove the shortened send wait and the drained VLAN request
+  ([`9b1cfc5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/9b1cfc5c9cb79f8b1871b92228b4f038ebc4252c))
+
+- **drain**: Assert that the paused key refused at the cutoff
+  ([`8b7852e`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8b7852edd66dd7e4fab75227295657cb4b7f06bd))
+
+- **drain**: Check that skip retention removes duplicates in the database
+  ([`84fa331`](https://github.com/marcinpsk/netbox-nso-plugin/commit/84fa3314f1424cd128276394a1af1908f7883e44))
+
+- **drain**: Expect the compaction rotation in the quiesced-tick test
+  ([`1d38d7c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1d38d7c8d75e2b2085e85b8a0d2fd89aa94c499f))
+
+- **jobs**: Delete the scheduled RQ jobs of each private test queue
+  ([`675b741`](https://github.com/marcinpsk/netbox-nso-plugin/commit/675b74143d6f8fda5cfcc4e2641fb74f72a89f67))
+
+- **jobs**: Follow the system job run wrapper in three existing tests
+  ([`72813ba`](https://github.com/marcinpsk/netbox-nso-plugin/commit/72813babdbd687485b3000c3d9b3808feeb1b298))
+
+- **jobs**: Keep the coverage of a tick that returns after a caught timeout
+  ([`67cb92a`](https://github.com/marcinpsk/netbox-nso-plugin/commit/67cb92a7ba86600b5c67a3f49eed74467e4adb6b))
+
+- **jobs**: Let the timed-out inventory read use up its allowance
+  ([`88e0e34`](https://github.com/marcinpsk/netbox-nso-plugin/commit/88e0e34c29713eeeefb1d3282e08f345faff4443))
+
+- **jobs**: Make two deadline tests independent of budget and server settings
+  ([`4ba6262`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4ba626261dd5adc4f93998fbf5f843193a6daddd))
+
+- **jobs**: Pin the inventory read to the job thread
+  ([`d9379ba`](https://github.com/marcinpsk/netbox-nso-plugin/commit/d9379ba16608dbef5ea81d7d51c0bd17e51fd707))
+
+- **jobs**: Prove that the alarm itself ends the rotation save's wait
+  ([`9b5c661`](https://github.com/marcinpsk/netbox-nso-plugin/commit/9b5c66163ce031cbf2bd1980ae3acc8ea8d0315e))
+
+- **jobs**: Prove the cut inventory read reached the adapter
+  ([`da41c1f`](https://github.com/marcinpsk/netbox-nso-plugin/commit/da41c1f54d9ebb1adb479f5728a2e507dda1aaf7))
+
+- **jobs**: Raise the rotation-save alarm only once the save waits
+  ([`811ea50`](https://github.com/marcinpsk/netbox-nso-plugin/commit/811ea5068a8e598365ea705869f15aea17a0e9e9))
+
+- **jobs**: Raise the statement alarm only while the statement runs
+  ([`be45c3e`](https://github.com/marcinpsk/netbox-nso-plugin/commit/be45c3ef8c8681d613d88ec73e1886a01abacf56))
+
+- **jobs**: Send the overrun test's requests straight to its loopback server
+  ([`8776d21`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8776d21c452d3e098d0af85d1d8f3045994aee28))
+
+- **middleware**: Pin that the sync-complete callback runs without a request transaction
+  ([`7e19eb9`](https://github.com/marcinpsk/netbox-nso-plugin/commit/7e19eb9e820e1ec5e4a888dac4142fd8861da72d))
+
+- **opengrep**: Pin the carry-in-finally match inside a nested block
+  ([`bb42fec`](https://github.com/marcinpsk/netbox-nso-plugin/commit/bb42fece00496004823f11c480560e96b2d7b8fd))
+
+- **opengrep**: Pin the stamp under a bare if in finally
+  ([`40e48e2`](https://github.com/marcinpsk/netbox-nso-plugin/commit/40e48e26e8f1b0f24860348c1ba1fcf73d639414))
+
+- **renderer-audit**: Follow the drain's audit into its admitted body
+  ([`44b6271`](https://github.com/marcinpsk/netbox-nso-plugin/commit/44b627134fe472b566f918b74ba68615da328d1f))
+
+- **retention**: Check the resume cursor before the deadline tests reuse it
+  ([`94f06cb`](https://github.com/marcinpsk/netbox-nso-plugin/commit/94f06cb5728b05c30eaaeb676ff9f6c878e66675))
+
+- **signals**: Cover the mapping check when a sweep warning records its outcome
+  ([`4fc0045`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4fc00453df0e21bbd6b7bb965a654303e08352e8))
+
+- **signals**: Hold the management row while the adapter error record waits on it
+  ([`3d8820c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3d8820c8b32b8dd5358b5bbceadcda80f88c71b2))
+
+- **signals**: Pin that a skipped control push leaves the outcome number alone
+  ([`ab32c30`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ab32c30aa37da73cbb938f0630474e0c19ecf04f))
+
+- **signals**: Reach the re-onboard guard in the dead rekey test
+  ([`1bcb61a`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1bcb61a3c8903161ebdf6117aafd22811d8c412f))
+
+- **views**: Pin the link retry's messages for a completed attempt
+  ([`67455e5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/67455e552eb330b1df0f92d15aa590323096cf84))
+
+
 ## v1.19.0 (2026-11-13)
 
 ### Bug Fixes
