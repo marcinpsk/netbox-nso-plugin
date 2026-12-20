@@ -85,7 +85,7 @@ dev = [
     "build",
     "packaging",
     "reuse",
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     "pre-commit",
     "pytest",
     "pytest-django",
