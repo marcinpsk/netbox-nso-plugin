@@ -88,8 +88,8 @@ def _local_hook(hook_id: str, tool: str) -> dict[str, object]:
     assert len(hooks) == 1, f"pre-commit must define one local {hook_id} hook"
     hook = hooks[0]
     command = shlex.split(hook["entry"])
-    assert command[:5] == ["uv", "run", "--frozen", "--native-tls", tool], (
-        f"the local {hook_id} hook must run {tool} via uv run --frozen --native-tls"
+    assert command[:5] == ["uv", "run", "--frozen", "--system-certs", tool], (
+        f"the local {hook_id} hook must run {tool} via uv run --frozen --system-certs"
     )
     assert hook["language"] == "system"
     return hook
