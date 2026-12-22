@@ -1293,3 +1293,44 @@ Changes from v2 r2 (verbatim list):
     web request, including NetBox background jobs.
 16. **Address contract (NB14).** Settlement compares addresses without L6 locks; address
     freshness is eventual by contract.
+
+### v2 round 3 (opus reviewer, read-only, on v2 r3): NOT-RATIFY
+
+Closed: K1, K2, K3, J5, NB1-NB14 (models: K2 0/159 damage, orphan pass 0 bad in six
+cases). Change 2's null-key CAS is safe for integrity; a pending retirement can offboard a
+leftover before a new row's first successful bind, which is non-blocking and shares L1's
+fix. New blockers: L1 (a provision sequence fixed at attempt creation is refused on its
+own replay, and the adapter re-queues an interrupted provision job,
+`core/claim.py:224-231`; a retirement sent later with a send-time sequence starves the
+attempt; next variant of E2), L2 (the link response does not return
+`control_link_seq`, so after a no-op link the plugin and adapter values differ and
+every intent is refused). Verified in session: the re-queue disposition. The reviewer
+expects to ratify with L1 and L2 fixed.
+
+### 7.7 Merged design v2 r4
+
+Changes from v2 r3 (verbatim list):
+
+1. **One rule for every fenced durable operation (L1, general fix).** An operation that
+   has a durable plugin row (a retirement, a provision attempt) allocates its sequence
+   when that row is written, under N's device intent lock (L4), stores it on the row, and
+   resends the same sequence on every retry. The adapter stores the operation identity
+   with the fence (`NetboxLink[N].last_op = (kind, operation id)`, and the same on
+   `LinkHead[M]`) and accepts an equal sequence from the same operation identity as a
+   replay that returns the stored result. A retirement that answers `link_stale` is
+   complete. Binds keep claim-time sequences: a bind has no durable operation row, and a
+   retried bind is a new claim with a new sequence that re-asserts the current desired
+   state.
+2. **No provision while a retirement for N is pending (L1).** Creating a provision attempt
+   for N is refused while any retirement for N is pending, checked under L4 of N. With
+   change 1 this makes the attempt's sequence higher than every retirement written for N.
+3. **The response carries `control_link_seq` (L2).** The link response returns the
+   device's `control_link_seq` after the transaction; settlement records that value as
+   the row's `link_control_seq`.
+4. **Freed identities include orphan retirements (round-3 NB12 note).** Change 14 of r3
+   also fires when an orphan retirement offboards a device.
+5. **Retirement claim wait (round-3 non-blocking).** Retirements use a short device-claim
+   wait and rely on their backoff, so a long sync does not hold M's new bind for a whole
+   job budget.
+6. **UI text for a failed provision (round-3 NB6 note).** A `provision_failed` row cannot
+   change its source; the banner says to delete and re-provision.
