@@ -1,8 +1,8 @@
 # Adapter link job (#1930)
 
-Status: split at the round-5 cap. The plugin scheduling core (A) is ratified; adapter
-admission and restore (B) are not. Record of the design-blind flow: brief, blind designs,
-merge, ratify rounds.
+Status: design v2 in progress (section 7). The v1 flow (sections 1-6) split at the round-5
+cap, and its split core was blocked in round 6. The operator chose to reunite the plugin
+and adapter parts and to start again from a fresh blind co-design (2026-12-22).
 
 ## 1. Brief
 
@@ -887,3 +887,217 @@ operator decision (section 6).
      D8 but not D4.
 - B: a new design card seeded with G1-G3, H1's atomic part, the round-5 non-blocking
   findings and section 3.7, created after A's first increment lands.
+
+
+## 7. Design v2: plugin and adapter together
+
+### 7.1 Brief v2
+
+Operator decision 2026-12-22: option 2 (reunite A and B; the adapter part must be done),
+with a fresh blind co-design by Fable and gpt-6.3-astra. The round caps of the skill are
+overridden by the operator for this design.
+
+The v2 brief is section 1 (today's link, D1-D8, constraints, AC1-AC10, candidate shapes)
+plus:
+
+- **Decision v2.** Design the complete link: plugin scheduling, running and recording
+  for one management row, and what the adapter checks and stores so that link effects
+  apply in order, to the right adapter device, and recover correctly.
+- **Further facts** given to both designers: adapter ids and epochs do not prove
+  identity; the no-op rekey keeps the epoch; the adapter scheduler writes scope and IPs;
+  onboard adopts a null-owner identity; intent delivery depends on adapter control state;
+  the repair invalidates delivery baselines; plugin restore runs through
+  `nso_intent_restore`; `adapter_instance_id` is editable.
+- **Settled fact:** R0-1 (a client abort does not stop the adapter).
+- **25 scenarios** from rounds 1-6, stated as situations without their fixes: B1-B9,
+  N1, N2, N4, C1-C9 shapes, E1-E3, F1-F3, G1-G3, H1-H3.
+
+### 7.2 Blind designs v2
+
+Isolation: both designers got the same brief file and read code only from worktrees that
+do not hold this record (plugin develop 591c3b2f plus a README change, adapter develop
+8262669). Both were told not to open this record, `.handoff/`, kb data or the earlier
+round files; their tool calls and logs show no access to them.
+
+- **Design F (Fable, Claude agent, read-only, default effort; full text `adapter-link-job/v2-design-f.md`).** One adapter request per
+  attempt: `PUT /api/v1/netbox-devices/{N}/link` with `X-Link-Seq`. The adapter keeps a
+  per-NetBox-device fence row, resolves the target by owner and identity (never by the
+  plugin's stored id), and binds, replaces control and admits the sync in one
+  transaction. Plugin: `link_requested`/`link_served` counters, a DB-clock lease with a
+  frozen target, an on-commit fast path in process, a drain gate on link pending, and
+  the repair reduced to "request link on divergence".
+- **Design S (gpt-6.3-astra, codex, read-only, effort high; full text `adapter-link-job/v2-design-s.md`).** Three adapter phases
+  (bind, replace control, notify) plus a control-resolution endpoint and a retirement
+  endpoint; an immutable assignment UUID per management row and device, with a retired
+  assignment ledger; a session advisory lock per row instead of a lease; a writer epoch
+  for restore; input-version triggers for device and IP changes; a plugin drain gate and
+  an adapter-side intent check; no on-commit execution (periodic job and Retry only).
+
+### 7.3 Divergence table v2
+
+| # | Decision | F | S | Disposition and evidence |
+|---|---|---|---|---|
+| W1 | Adapter operations per attempt | One request: bind, control, sync admission in one transaction | Three phases plus control resolution | **F.** One transaction removes the stage windows behind D5, D6, F3 and G2 by construction. S needs the control-authorization interlock (S section 10) only because control is a separate phase. Depth: one endpoint hides the whole decision. |
+| W2 | Ordering key | Per NetBox device, one global sequence | Per assignment UUID, retirement tombstones | **F.** E1 (two creates of one row name different devices) and F1 (two rows address one device) both reduce to "order requests per adapter target"; requests act only on devices owned by N or by nobody, and the N fence orders all of them. Delayed requests of a moved row act on the old N and are refused once a newer request for that N is admitted. S's retirement ledger is kept as an open item only for offboard (W8). |
+| W3 | Plugin execution exclusivity | DB-clock lease with token | Session advisory lock across HTTP | **F.** Precedent `drain.LEASE` and `_db_now`; works with any connection pooling (S 19.6 names the pooling risk). The adapter fence makes an overlap after lease expiry harmless. |
+| W4 | When work runs | On-commit fast path in process, budget-aware in jobs; periodic pass; Retry | Periodic pass and Retry only | **F**, with the H2 drain gate. Keeps develop's latency; no Redis on the path (C9). |
+| W5 | Demand from management-row inputs | Python compare in `save_management` | Writer plan plus trigger | **Trigger** (v1 r3 change 1, ratified): a `BEFORE UPDATE` trigger bumps `link_requested` from one constant `LINK_INPUT_FIELDS`, so raw updates cannot skip demand. |
+| W6 | Demand from device address inputs | `dcim.Device` save receiver | Version table with triggers on device and IP rows | **F's receiver plus the existing control audit compare** (`renderer_audit.py:387-394` turned into compare-then-request). An address change does not change how the adapter admits intent, so H2 does not apply; drift within one audit cadence is acceptable. Unresolved U2 asks the reviewer. |
+| W7 | Deterministic refusal (identity claimed, leftover, 422) | Marked served with a banner | Kept owed, blocked | **S.** A refusal marked served opens the drain gate and lets intent go to a stale or foreign `adapter_device_id`. Refusal keeps work owed with `link_retry_at` backoff. |
+| W8 | Offboard on row delete | Kept by stored id (F risk 6) | Retirement endpoint and ledger | **Owner-keyed delete:** `DELETE /api/v1/netbox-devices/{N}/link` with `X-Link-Seq`, acting only on a device owned by N. A bare-id delete can remove a reused foreign id (an H1 shape). The full retirement ledger is not needed: the N fence orders a delayed create against the delete. |
+| W9 | Restore | Advance sequence above the adapter maximum; fence rows only on mismatch | Writer epoch transition; fence every row | **v1 r4 procedure (E4, closed in round 4) plus S's fence-all.** F's watermark alone repeats C7 (an in-flight pre-restore request can carry a sequence above the visible maximum). Stop old senders, restart the adapter (drops in-flight requests), read the maximum fence, advance the sequence, make every mapped row owed and fenced (G3). A writer epoch is the alternative if a restart cannot be guaranteed. |
+| W10 | Intent ordering | Plugin drain gate | Plugin drain gate and adapter `link_not_ready` check | **Plugin gate only.** An intent request formed while the link was served was accepted by the operator under that control state; applying it under that state matches the operator's order. Gate covers claim, takeover and forced delivery (`drain.py:490-505`). |
+| W11 | Running sync during a rekey | Family fences, as rekey today; epoch-conditional publication refuses stale results | Device claim, `device_busy` | **F** (today's behavior). Unresolved U1 asks the reviewer. |
+| W12 | Instance-id correction | Allowed; children owed and fenced | Allowed with membership locks | **Allowed** (replaces v1 r3 change 3): a trigger on `NSOInstance` bumps children and sets their source fence; the adapter resolves by owner, so a changed instance is a rekey. |
+
+### 7.4 Merged design v2 r1
+
+**Plugin data** (`NSODeviceManagement`): `link_requested` (bigint, insert 1),
+`link_served` (bigint, insert 0), `link_claim_token`, `link_claimed_at` (DB clock),
+`link_target` (frozen JSON of the claimed request), `link_retry_at` (DB clock);
+kept: `adapter_device_id`, `adapter_source_epoch`, `source_epoch_aware`,
+`source_rekey_pending`, `adapter_link_error`, `adapter_link_attempted_at`; deleted:
+`adapter_link_attempt`, `adapter_link_outcome_attempt`. Sequence `nso_link_seq`. All
+link fields join `_STALE_SAVE_PROTECTED_FIELDS` and the mirror-only set.
+
+**Owed and eligible.** Owed: `onboard_status == ""` and `link_served <
+link_requested`. Eligible: owed, no live lease, `link_retry_at` null or past (Retry
+ignores backoff). UI: "Adapter link pending" when owed and no error; the banner when
+`adapter_link_error` is set.
+
+**Demand writers.** (1) `BEFORE UPDATE` trigger on the management row: a change of any
+column in `LINK_INPUT_FIELDS` (`device_id`, `nso_instance_id`, `nso_device_name`,
+`manage_description`, `manage_enabled`, `auto_apply`, `sync_before_apply`,
+`onboard_status`) sets `link_requested = OLD.link_requested + 1`. (2) Trigger on
+`NSOInstance`: a change of `adapter_instance_id` bumps every child and sets its
+`source_rekey_pending` (the instance save already holds every L5 row,
+`intent_state.py:1705-1713`). (3) `dcim.Device` save receiver: a change of
+`primary_ip4`, `primary_ip6` or `oob_ip` calls `request_link`. (4) `request_link(pk)`:
+Retry, the periodic divergence detector, the control audit compare, page renders, and
+read-gate incarnation adoption.
+
+**Module `link_runner.py`** (the only caller of `adapter_client.link_device` and
+`unlink_device`, the only writer of link outcome fields):
+`request_link(pk) -> int`, `run_link(pk, *, deadline) -> LinkRun`,
+`drain_link_requests(rows, snapshot, *, deadline, rotation)`, `link_state(mgmt)`.
+
+**One attempt.**
+
+1. *Claim* (one `mirror_transaction` over the control footprint, L2 L4 L5 L6; no
+   adapter call): refuse `NOT_CLAIMABLE` (gone, provisioning, not owed), `BUSY` (live
+   lease), `PAUSED` (deployment quiesced). Address coverage mismatch: recompute the
+   footprint, up to 3 times, then `RETRY` (owed). If `source_rekey_pending`:
+   `_invalidate_source_admissions`. Take `seq = nextval('nso_link_seq')`. Freeze
+   `link_target = {request: link_requested, seq, N, nso_instance, nso_device_name,
+   expected_device_id, attributes, auto_apply, sync_before_apply, primary_ip, oob_ip}`.
+   Write the token and `link_claimed_at = now()` (DB clock). Cutoff = min(deadline, now
+   + `LINK_ATTEMPT_BUDGET`); `LINK_LEASE` > budget + margin.
+2. *Send* (no locks): `PUT /api/v1/netbox-devices/{N}/link`, header `X-Link-Seq`,
+   under `delivery._under_deadline` (abortable, late results discarded).
+3. *Record* (L4 then L5): row gone `GONE`; token differs `DISCARDED` (nothing written).
+   - 200: write `adapter_device_id`, `adapter_source_epoch`, `source_epoch_aware`. If
+     `created`, `rebound` or `identity_changed`: `invalidate_delivery_baselines`,
+     `_invalidate_source_admissions`, the dead-rekey reset marker (H3, round-6
+     non-blocking). Clear `source_rekey_pending` only when the row's current source
+     equals the target identity. `link_served = max(link_served, target.request)`,
+     error "", clear claim and `link_retry_at`. On commit: kick the outbox fast path for
+     the device. `LINKED`.
+   - 409 `identity_claimed`, `identity_leftover`, 422: error message, `link_retry_at =
+     now + LINK_REFUSAL_RETRY` (30 min), clear claim, served unchanged. `REFUSED`.
+   - 409 `link_stale`: error "the adapter holds newer link state", clear claim,
+     `link_retry_at` short. `STALE`.
+   - Transport, 5xx, deadline, invalid response: error, backoff, clear claim. `FAILED`.
+   - Record write fails: nothing written, the lease expires, the row stays owed.
+     `NOT_RECORDED`.
+
+**Adapter endpoint `core/link.py` `bind_netbox_device`** (router `api/netbox_links.py`).
+One transaction: validate (422 before locks); `netbox_link[N]` insert-or-lock FOR
+UPDATE; refuse `X-Link-Seq <= netbox_link.link_seq` (409 `link_stale`, detail
+`admitted_link_seq`); set it; resolve `by_owner(N)` and `by_identity(T)`; take the
+all-family fences, then the device rows FOR UPDATE ascending; re-resolve (3 passes, then
+409 `conflict` reason `retry`, transient); apply the case; replace `ManagedScope`,
+`DeviceSettings` and failover IPs (no inner commit, failover safety kept: a refused OOB
+replacement returns 409 `active_oob_conflict`); admit the sync through
+`admit_coalescible_job` in the same transaction (no admission: success with
+`sync_job_id = null`); commit. A server `lock_timeout` below the plugin request timeout.
+
+| Case | owner N | identity T | Action |
+|---|---|---|---|
+| i | none | none | create `(N, T)`, epoch 1 |
+| ii | none | null owner | adopt |
+| iii | none | owner M != N | 409 `identity_claimed` |
+| iv | D | D | control only |
+| v | D | none | rekey D to T (epoch + 1, mirrors and scope cleared) |
+| vi | D | L, null owner | 409 `identity_leftover` |
+| vii | D | X, owner M != N | 409 `identity_claimed` |
+
+Response: `device_id`, `source_epoch`, `link_seq`, `created`, `rebound` (`device_id !=
+expected_device_id`), `identity_changed`, `sync_job_id`. Writes only devices owned by N
+or by nobody. `DELETE /api/v1/netbox-devices/{N}/link` (same fence, same lock order)
+offboards only the device owned by N; the management-row delete calls it through
+`link_runner`. Trigger: `netbox_link.link_seq` only increases.
+
+**Deleted, adapter:** the plugin onboard path of `POST /api/v1/devices` (the provision
+path keeps the core function), `PATCH /api/v1/devices/{id}`, `PUT
+/api/v1/devices/{id}/scope` (GET stays), `POST .../sync-notify`, the bare-id plugin
+delete, and the scope and IP write of `_scheduled_scope_reconcile` (its offboard of absent
+devices stays).
+
+**Deleted, plugin:** `_sync_source_change`, `_onboard_into_adapter`,
+`sync_scope_to_adapter`, `_queue_scope_sync`, `LINK_NOT_RECORDED`, `_start_link_attempt`,
+`_record_link_error`, `_current_link_row`, `_stored_link_row`, `_link_mapping`,
+`_locked_link_attempt`, `_sync_committed_scope_to_adapter`, `_link_to_adapter`,
+`_notify_adapter`, `_record_link_outcome`, `push_management_control`, the send in
+`_update_management_control`, `_classify`, `_broken_links`, `_flag_link_error`,
+`reconcile_device_links`, the attempt fields, the client's `onboard_device`,
+`patch_device`, `set_scope`/`set_control_state`, `sync_notify` and bare-id delete.
+
+**Recovery and repair: one decision table** (the adapter's). The plugin classifies a row
+as current iff `by_owner(N)` exists, its id equals `adapter_device_id`, its identity
+equals the row's current source and its epoch equals `adapter_source_epoch`; otherwise
+`request_link`. Nothing in the plugin chooses a device. Page renders and the mirror pass
+write no warning.
+
+**Callers.** Fast path: `on_commit` runs `run_link` once in process (twice if still
+owed); in a system job only when more than `LINK_FAST_PATH_MIN` remains before the
+request limit; never raises into the saver. Retry: `request_link` then `run_link`
+synchronously; the message follows `LinkRun`. Periodic pass 2: detect divergence on the
+snapshot, re-request refused rows past `link_retry_at`, then run eligible rows least
+recently attempted first, capped per run, under the pass deadline. Provision completion:
+an ordinary row save (trigger plus fast path).
+
+**Drain gate (H2).** `drain._claim_locked` locks the management row with
+`adapter_device_id__isnull=False` (`drain.py:490-505`); add `link_served ==
+link_requested` and `source_rekey_pending = False`. Otherwise keep the work and return
+`None`. This covers claim formation and takeover.
+
+**Restore.** `nso_intent_restore`: (a) stop old web, RQ and audit senders before the
+database is replaced; (b) bring the restored database up with the deployment gate
+exclusive; (c) restart the adapter; (d) read the maximum `netbox_link.link_seq` (new
+read endpoint); (e) advance `nso_link_seq` above it; (f) for every mapped row: clear the
+claim, set `link_requested = link_served + 1`, `source_rekey_pending = True`, invalidate
+admissions (G3); (g) open the gate. Adapter rebuild or restore: the fence is empty or
+older, so plugin sequences stay higher; read-gate incarnation adoption requests a link
+for every row, and `created`/`rebound` answers invalidate baselines.
+
+**Guards.** Triggers: demand (W5), monotone counters (`link_requested` and `link_served`
+never decrease, served never above requested, served changes only while the old row has
+a claim token), the instance trigger, the adapter fence. Type constraint: `_record`
+takes a `ClaimedLink` that only `_claim` builds. OpenGrep (local pre-commit only):
+`link_device`/`unlink_device` only in `link_runner.py`; link outcome fields written only
+in `link_runner.py` and the restore command; adapter `set_scope`, `upsert_failover_ips`,
+`rekey_device` only in `core/link.py` and their definitions.
+
+**Scenarios.** As design F section 10 (`adapter-link-job/v2-design-f.md`), with W7 (refusals stay owed: scenarios 18, 22),
+W8 (offboard by owner) and W9 (restore: scenario 21) applied.
+
+**Unresolved going into v2 round 1.**
+
+- U1. Must the link endpoint take the device execution claim (a running sync during a
+  rekey), or are the family fences and the epoch-conditional publication enough (W11)?
+- U2. Is the device receiver plus the audit compare enough for address inputs (W6)?
+- U3. Intent producers return early while `adapter_device_id` is null
+  (`signals.py:1255-1263`), so an Accept during onboarding is dropped. Fold into this
+  design, or a separate card?
+- U4. Provision cleanup deletes by bare id (`provision_lifecycle.py:357-379`). Move it to
+  the owner-keyed delete here, or a separate card?
