@@ -1334,3 +1334,43 @@ Changes from v2 r3 (verbatim list):
    job budget.
 6. **UI text for a failed provision (round-3 NB6 note).** A `provision_failed` row cannot
    change its source; the banner says to delete and re-provision.
+
+### v2 round 4 (opus reviewer, read-only, on v2 r4): NOT-RATIFY
+
+Closed: L1, L2, the round-3 null-key note (models: fixed provision sequence 0 bad in four
+variants; orphan against a later row 0/4 offboards after an admitted bind). Claim-time
+sequences for binds do not reopen E2, J7 or K3. New blocker M1 (specification level): the
+provision mapping is fenced and keyed on the management row M, but M is written only after
+the adapter accepts the provision POST and is rolled back on a permission denial
+(`onboarding.py:460-490`). Verified in session. Non-blocking: take L4(N) first in the
+provision transaction; restore of an open tombstone can resubmit a stale sequence; an
+orphan not yet retired can block a provision mapping (same as develop).
+
+### 7.8 Merged design v2 r5
+
+Changes from v2 r4 (verbatim list):
+
+1. **Provision fenced on the attempt, not the row (M1).** The provision mapping consults
+   `NetboxLink[N]` only, with operation identity `("provision", attempt id)`, and sets
+   `NetboxLink[N].key = ("provision", attempt id)`. `LinkHead[M]` is not touched: the
+   attempt's sequence exceeds every retirement written for N (r4 change 2), so a delayed
+   bind of an earlier row is refused by that row's retirement or by `NetboxLink[N]`. The
+   row's first bind after completion takes over the key (`key = M`).
+2. **Retirement key while never bound (M1).** A row's retirement sends `expected_key =
+   ("provision", attempt id)` while the row has not completed a bind, and `expected_key =
+   M` afterwards.
+3. **Orphan pass excludes open tombstones (M1).** The orphan pass skips N while an open
+   provision tombstone references N; the tombstone sweep owns cleanup of a successful
+   attempt without a row (`jobs.py:274-281`).
+4. **Provision lock order (round-4 non-blocking).** The provision transaction takes L4(N)
+   first, before the `NSOInstance` row, and allocates the attempt's sequence inside it.
+5. **Restore note (round-4 non-blocking).** A restored open tombstone resubmits its stored
+   sequence, which can be below fences advanced after the backup; the mapping is refused
+   and the operator re-provisions under a new attempt. The restore notes say so.
+6. **Out of scope, same as develop (round-4 non-blocking).** An orphan for N not yet
+   retired makes a provision mapping answer "already onboarded"; letting the provision
+   mapping use the bind's resolution cases is left to the provision card (#1937).
+
+**First increment, acceptance conditions and regression interleavings:** as round-4
+review section 5 (one cutover in both repositories; AC1-AC10 as restated plus the six
+added conditions; regression interleavings 1-17), with M1 applied.
