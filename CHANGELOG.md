@@ -2,6 +2,24 @@
 
 <!-- version list -->
 
+## v1.19.2 (2026-12-22)
+
+### Bug Fixes
+
+- **views**: Stop shadowing the messages import in validation loops
+  ([`591c3b2`](https://github.com/marcinpsk/netbox-nso-plugin/commit/591c3b2fa448240f71dbfdae1d2df48bc5330125))
+
+### Chores
+
+- **deps**: Bump filelock from 4.2.1 to 4.3.0
+  ([`ac79c56`](https://github.com/marcinpsk/netbox-nso-plugin/commit/ac79c568f324297a66274187021333374c374c05))
+
+### Documentation
+
+- **opengrep**: State OpenGrep 2.2.0 as the tested version
+  ([`962976d`](https://github.com/marcinpsk/netbox-nso-plugin/commit/962976d12bcf6068903635498a5fc992a5db83bf))
+
+
 ## v1.19.1 (2026-12-07)
 
 ### Bug Fixes
