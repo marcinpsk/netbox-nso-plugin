@@ -116,7 +116,7 @@ fi
 source /opt/netbox/venv/bin/activate
 
 if command -v uv >/dev/null 2>&1; then
-  PIP_CMD="uv --native-tls pip"
+  PIP_CMD="uv --system-certs pip"
 else
   PIP_CMD="pip"
 fi
