@@ -4999,9 +4999,9 @@ def _redistribution_errors(obj, user):
     try:
         native.full_clean()
     except ValidationError as exc:
-        for field, messages in exc.message_dict.items():
+        for field, field_messages in exc.message_dict.items():
             target = field if field in ("route_map", "metric", "metric_type") else "metric_type"
-            errors.setdefault(target, []).extend(str(message) for message in messages)
+            errors.setdefault(target, []).extend(str(message) for message in field_messages)
     return errors
 
 
@@ -5019,9 +5019,9 @@ def _static_route_errors(obj):
     try:
         native.full_clean()
     except ValidationError as exc:
-        for field, messages in exc.message_dict.items():
+        for field, field_messages in exc.message_dict.items():
             target = field if field in ("metric", "permanent", "tag") else "metric"
-            errors.setdefault(target, []).extend(str(message) for message in messages)
+            errors.setdefault(target, []).extend(str(message) for message in field_messages)
     return errors
 
 
@@ -5065,8 +5065,8 @@ def _vlan_name_errors(obj):
     try:
         obj.vlan.full_clean()
     except ValidationError as exc:
-        for messages in exc.message_dict.values():
-            errors.setdefault("name", []).extend(str(message) for message in messages)
+        for field_messages in exc.message_dict.values():
+            errors.setdefault("name", []).extend(str(message) for message in field_messages)
     return errors
 
 
