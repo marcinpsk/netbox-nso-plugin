@@ -1503,3 +1503,36 @@ main together. Follow-up cards created after the increment lands: none beyond #1
 **Out of this design (cards):** #1936 (adapter `_scheduled_intent_reconcile`), #1937
 (provision cleanup by bare id, provision resolution cases), #1938 (adapter consumers of
 the current binding).
+
+### 7.10 Adapter half as built (nso-adapter PR #171)
+
+Code review: two rounds (opus reviewer; gpt-6.3-astra stopped by its content filter).
+Round 1 found no invariant break; its findings (transient SQLSTATEs answered 500, the
+verdict judged only after the claims, a vanished device read as busy, a provision replay
+adopting an unlinked leftover, guard and doc gaps) are fixed with tests. Round 2 closed
+them and found only minor test, doc and TRUNCATE-guard gaps.
+
+Contract changes the plugin half builds against:
+
+- Replay and stale requests answer at once, before any claim, and write nothing.
+- `retry` also covers a deadlock, a statement timeout, a device deleted mid-request and the
+  spent request budget. One request takes at most 20 s before its commit, plus up to one
+  3 s claim-release lock wait. The plugin client timeout for link and retirement requests
+  stays above that (the 30 s default fits).
+- `control_link_seq` also moves on create, adopt and rekey.
+- Every intent PUT sends `X-Link-Control-Seq`; a missing header is 422.
+
+Protections the plugin half must own, because the adapter scope reconcile that held them
+is deleted:
+
+- **Mass-offboard valve.** The old reconcile did not offboard when the plugin list was
+  empty, and offboarded at most half the fleet per tick. The adapter accepts any number of
+  orphan retirements, so the orphan pass needs its own bound (for example: skip the pass
+  when the plugin has no management rows for an instance that the adapter inventory
+  shows as populated, and cap retirements per run).
+- **Audit trail.** The old reconcile wrote a NetBox journal entry for each offboard. The
+  orphan pass and the retirement path write it now, in NetBox, next to the decision.
+
+Accepted consequence (r1 N2): while a device runs on its OOB address and NetBox holds a
+different OOB address, every bind answers `active_oob_conflict`, the row stays owed, and
+intent to that device waits until failback.
