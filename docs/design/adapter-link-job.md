@@ -1,8 +1,9 @@
 # Adapter link job (#1930)
 
-Status: design v2 in progress (section 7). The v1 flow (sections 1-6) split at the round-5
-cap, and its split core was blocked in round 6. The operator chose to reunite the plugin
-and adapter parts and to start again from a fresh blind co-design (2026-12-22).
+Status: **v2 r5 RATIFIED** (section 7.9), plugin and adapter together, including the first
+increment. The v1 flow (sections 1-6) split at the round-5 cap and its split core was
+blocked in round 6; the operator then reunited the plugin and adapter parts and started
+again from a fresh blind co-design (2026-12-22).
 
 ## 1. Brief
 
@@ -1374,3 +1375,131 @@ Changes from v2 r4 (verbatim list):
 **First increment, acceptance conditions and regression interleavings:** as round-4
 review section 5 (one cutover in both repositories; AC1-AC10 as restated plus the six
 added conditions; regression interleavings 1-17), with M1 applied.
+
+
+### v2 round 5 (opus reviewer, read-only, on v2 r5): RATIFY
+
+Verdict: **RATIFY v2 r5**, plugin and adapter together, including the first increment
+below. M1 closed (models: K2 plus orphan pass 0/56 damage; key handover after a
+permission denial 0/60, normal 0/144, failed provision 0/112, delete before the first
+bind 0/1132 bad, refused first bind 0/652). No new blocker. Invariant recorded from the
+review: the sweep can mark a tombstone `terminal` only under the tombstone row lock, which
+the submit transaction holds, so the orphan pass cannot act on N during the submit window.
+
+### 7.9 Verdict and first increment
+
+**Rules the increment must also apply (round-5 section 3):**
+
+- A. **L4 first everywhere a tombstone is locked.** Provision attempt creation, provision
+  submit and the tombstone sweep take L4(N) before any tombstone row (the sweep reads
+  `netbox_device_id` without a lock, takes L4, then locks the tombstone and re-checks).
+  Otherwise attempt creation and the sweep or submit form a deadlock cycle.
+- B. **`expected_key` for a row without a provision attempt** (`manage_existing`) is M. A
+  miss on a pre-v2 device (null key) falls through to the orphan pass.
+- C. **Set-valued CAS.** `expected_key = {M}` plus `("provision", attempt id)` when the row
+  has an attempt; the adapter offboards when the current key is in the set. The attempt id
+  is stored on the row in the submit transaction.
+- D. **"Open" is literal.** The orphan pass excludes N only while a tombstone is in state
+  `open`, not "not closed", so a terminal tombstone stuck with `offboard_error` does not
+  block collection.
+- E. **New column for the link sequence.** The tombstone's existing `attempt_sequence` is
+  a per-identity counter; the `nso_link_seq` value goes in a new column.
+
+**Increment (one cutover, both repositories).**
+
+Adapter:
+
+- `LinkHead` and `NetboxLink` tables with `last_op` and key; the sequence trigger.
+- `PUT /api/v1/netbox-devices/{N}/link` and the retirement endpoint under the r3 change-12
+  transaction rules (device claims, `LinkHead`, `NetboxLink`, family fences, device rows,
+  scope, settings and IPs, job admission last; the claim released in-transaction).
+- `rekey_device`, `offboard_device` and `set_scope` as transaction-local helpers without
+  inner commits; `offboard_device` without its own claim acquisition.
+- The provision mapping fenced on `NetboxLink[N]` with the attempt key (r5 change 1).
+- `Device.control_link_seq` (moves only on a control change) returned in the link
+  response; the intent control check after replay detection in `begin_delivery`
+  (`api/intent_push.py:140-157`), answering 409 `link_not_ready`.
+- The inventory reports `NetboxLink[N].key` per device; a read endpoint for the maximum
+  fence sequence (restore).
+- Deletion of the scheduler's scope reconcile, its scope and IP writes and its offboard of
+  absent devices; deletion of the plugin onboard path of `POST /api/v1/devices`, of
+  `PATCH /api/v1/devices/{id}`, `PUT .../scope` and `POST .../sync-notify`. The bare-id
+  `DELETE` stays for provision cleanup only (#1937).
+
+Plugin:
+
+- Counters, the demand and fence trigger, the monotone guard, the retirement trigger and
+  `NSOLinkRetirement` with write-time sequences, leases and backoff.
+- `link_runner`: claim (DB clock after locks), send under `delivery._under_deadline`,
+  record with settlement on binding inputs, invalidation from local state, recording of
+  `control_link_seq`; `LinkRun` reports the adapter outcome and the recording separately.
+- `link_ready` on claim formation, takeover, direct delivery, switching preparation and
+  the operator actions; intent producers persist contributions while unmapped; the drain
+  freezes `link_control_seq` and re-forms on `link_not_ready`.
+- The orphan pass and the provision preconditions (rules A-E).
+- The instance trigger, restore steps, backoff rules, no nested execution outside web
+  requests.
+- Deletion of the old link path (section 7.4 list) and the attempt fields; the guards
+  (triggers, the `ClaimedLink` type constraint, OpenGrep rules in local pre-commit only).
+
+**Observable acceptance conditions.** AC1-AC10 as restated (section 3.4, AC1 restated),
+plus:
+
+1. After an edit, the row shows "Adapter link pending" until a link that started after
+   the edit is recorded. A superseded result writes no banner and no mapping.
+2. No adapter device whose owner has no row and no `open` tombstone survives two link
+   passes.
+3. A provision completes after an adapter re-queue, and is refused, with a message, while
+   a retirement for N is pending.
+4. After a no-op link, intent delivery is not refused. Intent formed before a control
+   change is re-formed and never admitted under the new control.
+5. Restore leaves every mapped row owed and fenced before the gate opens. An adapter
+   restore rotates the incarnation and every row is re-linked.
+6. Deleting a provisioned row before, during or after its first bind leaves no adapter
+   device for N after two link passes. A refused first bind followed by a delete removes
+   the provisioned device.
+7. No transaction that locks a provision tombstone takes L4 after the tombstone; a runtime
+   lock-order check covers it.
+
+**Regression interleavings** (real PostgreSQL, existing integration infrastructure; each
+red first against the current code where the behavior exists):
+
+1. A delayed create across a row move, then reuse of the old N.
+2. A delayed delete after the successor onboards; a retirement answering `superseded`.
+3. A delayed bind of a deleted row across provisioning.
+4. A provision re-queued after its mapping committed (replay).
+5. A provision attempted while a retirement for N is busy.
+6. Permission denial after the provision POST (no row, tombstone cleanup, orphan pass
+   excluded while `open`).
+7. An orphan retirement against a row created after it, with a refused and with a
+   successful bind.
+8. Plugin restore with rows created after the backup; adapter restore that resurrects a
+   retired device.
+9. A sync paused at the NED lookup while a rekey link waits for the claim; a failover tick
+   racing a link.
+10. A lost same-id rekey response with an existing reset marker.
+11. Takeover after a control-only link; a committed replay with a frozen stale header; a
+    no-op link followed by intent.
+12. Direct switching delivery and operator actions while the row is owed.
+13. Accept before the first mapping.
+14. The instance-id trigger against a concurrent insert.
+15. Restore with several outstanding revisions.
+16. Provision completion at the job's work cutoff (no nested run).
+17. Success and failure adapter outcomes, each followed by a failed record write.
+18. A provisioned row deleted while its first bind is in flight.
+19. A first bind refused (`identity_claimed`), then a delete.
+20. A delete during provisioning, before and after the adapter mapping.
+21. The orphan pass during the submit window (tombstone `open`, no row committed yet).
+22. Attempt creation concurrent with the sweep completing an earlier attempt for N, and
+    with a submit for N; no deadlock abort.
+23. A terminal tombstone with `offboard_error` and no row: the orphan pass collects it and
+    another row's `identity_claimed` clears.
+
+**Delivery.** The adapter part lands first as a PR toward adapter develop; the plugin part
+follows as a PR toward plugin develop and bumps the joined adapter pin. Both promote to
+main together. Follow-up cards created after the increment lands: none beyond #1936,
+#1937, #1938.
+
+**Out of this design (cards):** #1936 (adapter `_scheduled_intent_reconcile`), #1937
+(provision cleanup by bare id, provision resolution cases), #1938 (adapter consumers of
+the current binding).
