@@ -13,7 +13,7 @@ scripts/check-review-patterns scan
 ```
 
 Install OpenGrep from its official release, or set `OPENGREP_BIN` to an installed
-executable. The rules and fixtures are tested with OpenGrep 1.30.0. Install the
+executable. The rules and fixtures are tested with OpenGrep 2.2.0. Install the
 repository hooks with `pre-commit install --install-hooks`.
 
 The pre-commit hooks scan the package and its test files when Python or JavaScript
