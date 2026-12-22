@@ -792,11 +792,98 @@ end-to-end link replacement blocked on B", meaning the link is not fully ordered
 B lands. The split ships A as the final plugin scheduling design, not a stopgap: B adds
 fields to the same requests later.
 
+### 5.1 Split core r6-A (operator chose the split, 2026-12-22)
+
+r6-A is r3's verdict A with every element that sends to, or depends on, adapter link
+admission removed. The adapter API stays as it is on develop. Changes from r3 (verbatim
+list):
+
+1. No `nso_link_request_seq` and no `nso_control_seq`. Requests carry no sequence, no
+   `expected_netbox_device_id` and no expected binding. The PATCH, onboard, scope PUT and
+   sync-notify requests keep their current shapes.
+2. The plugin handles only the adapter answers that exist today: onboard 409
+   `netbox_device_claimed` (lookup by NetBox id, adopt, save with
+   `source_rekey_pending = True` and the admission invalidation in one transaction), the
+   PATCH 404 re-onboard, and the PATCH 409 for a claimed identity (recorded as `FAILED`).
+   A verified adapter row with a null NetBox owner is adopted through onboard, which the
+   adapter already does (`core/onboarding.py:318`).
+3. The restore link step (C7, E4, G3) moves to B. The plugin restore procedure does not
+   change.
+4. The adapter-side items of r2 and r3 move to B: the admission module, `link_hwm`,
+   `source_request_hwm`, `control_hwm`, the 409 reasons, `set_scope` as one
+   transaction, and the removal of the scheduler's scope writes.
+
+Kept from r2 and r3, unchanged: the data table (3.4) with the revision trigger column list
+from `LINK_INPUT_FIELDS` (r3 change 1); the owed predicate and eligibility; the DB-clock
+lease and the cutoff; `link_job.py` and its interface; the claim and record fences on the
+token and the claimed revision; per-stage gates (r3 change 5); the control push that
+compares the expected `LinkTarget` under its locks and refuses while onboarding or a
+rekey is unfinished; notify only while the revision matches; the callers (enqueue-only
+`on_commit` kick, the link pass in `RefreshDeviceSyncCacheJob`, Retry with `force`,
+budgeted saves that do not enqueue); the instance-id rule (r3 change 3) with its model
+validation and trigger; warnings with the observation token (r3 change 8); stale-save
+protection; the opengrep guard; the plugin deletions.
+
+**Acceptance predicate for r6-A.** AC1 first half (one live plugin sender per row, the
+lease), and AC2 to AC10 as written in section 1. AC6 holds for the plugin side: the
+control push and success are fenced on the claimed revision and the gates, and the push
+compares the expected target under its locks.
+
+**Residual gaps, the same as on develop today, now owned by B:** D7; the second half of
+restated AC1 (an adapter effect of a superseded attempt that the adapter executes after
+the client cutoff can apply after a newer attempt's effect); adapter-side owner and
+binding checks; recovery beyond the 404 re-onboard and the repair paths; the adapter
+scheduler's scope writes; the restore boundary.
+
+**Verdict request (round 6, the one counted round for the split core).** Does r6-A
+satisfy its own predicate without B, and does it not depend on B for correctness,
+recovery, authorization or integrity? Does it widen any residual gap compared with
+develop?
+
+### Round 6 (gpt-6.3-astra, effort high, on r6-A): NOT-RATIFY, design blocked
+
+The one counted round for the split core. Three blockers, each checked in session
+against the code:
+
+- **H1** (caused by removing B): the repair refuses a mapping whose adapter row belongs
+  to another NetBox device (`sync_cache.py:440-446`) and skips pending rekeys, but the
+  owed predicate has no ownership condition. The migration makes every row owed, so the
+  automatic link pass pushes scope to the foreign row, or PATCHes a reused id during a
+  pending rekey. Develop reaches these rows only on an operator save or Retry. Smallest
+  fix: verify the recipient (owner and binding, device GET) before an automatic send, and
+  keep a foreign or ambiguous mapping ineligible.
+- **H2** (already in r3's A): develop runs the link in the request's `on_commit`
+  (`signals.py:914`), so control reaches the adapter before the save returns. The
+  enqueue-only kick lets a following Accept deliver intent while the adapter still holds
+  the old `auto_apply` or managed attributes (automatic Apply after the operator turned
+  it off; a 422 refusal that retires the contribution). Smallest fix: park
+  control-dependent delivery while the control revision is unserved, or keep the
+  synchronous request-time run.
+- **H3** (already in r3's A): the repair invalidates delivery baselines after a remap
+  (`sync_cache.py:431`); the 404 re-onboard path (`signals.py:1098-1117`) does not. An
+  automatic pass can re-onboard first and consume the evidence the repair would use, so
+  the audit never recreates the lost intent. Smallest fix: invalidate delivery baselines
+  in the same transaction as every replacement-id write.
+
+Non-blocking: keep the dead-rekey reset marker with the replacement mapping; test the
+instance-id trigger under concurrency; use the current adapter error contract
+(`exc.detail["reason"]`); keep lease and deadline accounting separate; test the
+assembled maintenance tick; bump `PLUGIN_MIGRATION_HEAD`.
+
+**Status: blocked.** Under the skill, a split core does not split again. Next step is an
+operator decision (section 6).
+
 ## 6. Open work and next action
 
-- Operator decision: build A first (proposed), or continue B's design before any code.
-- If A: first increment = migration (revision trigger from `LINK_INPUT_FIELDS`, link
-  fields, instance-id trigger), `link_job.py`, rewired callers, deletion of the old
-  path, guard, tests through the real save, Retry and periodic-job entry points.
-- B: a new design card seeded with G1-G3, the round-5 non-blocking findings and
-  section 3.7.
+- **Operator decision (design blocked after round 6).** Options:
+  1. (Recommended) Override the cap for one round on r7-A: r6-A plus the three plugin-side
+     fixes, chosen so the core cannot widen a develop gap by construction: keep the
+     synchronous request-time link run for web saves (the RQ kick only where no request
+     exists), make a row with an unverified, foreign or ambiguous recipient ineligible for
+     automatic sends, and invalidate delivery baselines with every replacement-id write.
+  2. Reunite A and B and continue B's design (G1-G3 plus H1) before any code.
+  3. Drop the automatic link pass from the first increment: durable revision and lease
+     only, attempts still started by saves and Retry as on develop. This closes D1-D3 and
+     D8 but not D4.
+- B: a new design card seeded with G1-G3, H1's atomic part, the round-5 non-blocking
+  findings and section 3.7, created after A's first increment lands.
