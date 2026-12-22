@@ -1209,3 +1209,87 @@ consumer is gated during that interval: the source fence blocks reads, `link_rea
 blocks delivery, and change 8 blocks intent admission. The design accepts the transient
 state instead of S's control-resolution interlock, which blocks operator edits during an
 adapter outage. Reopen if a consumer that does not check these gates is found.
+
+### v2 round 2 (gpt-6.3-astra stopped by its content filter; opus reviewer, read-only): NOT-RATIFY
+
+The astra run ended on OpenAI's cybersecurity content filter after reading code and
+returned no review; per the launch reference the round went to an opus reviewer with the
+same prompt and the round-1 review. Closed: J1-J4, J6-J11, N1-N4, U1-U4, scenarios 4, 6,
+9, 12, 15, 16, 17, 21, 22, 23 (models: S15 0/176, E1 0/176, S16 0/5, identity swap
+0/247). Not closed: J5. New blockers: K1 (change 3 deletes the only collector of orphan
+adapter devices: plugin restore, adapter restore and cutover each leave a device owned by
+N with no row and no retirement), K2 (the retained provision mapping writes N-owned
+devices without touching either fence; model 21/66 bad, 0/165 with the fix), K3 (the
+drain's takeover replays the same sequence and body, `drain.py:507-560`, and
+`mapping_epoch` does not cover control, `drain.py:402-417`, so a parked claim either
+stalls or replays under new control). Verified in session: K3's drain facts. The
+round-2 claim is REFUTED as worded: the adapter's sync write-back, plugin operator
+actions gated only on `adapter_device_id` (`views.py:3664-3677`, `3828-3836`,
+`3863-3867`) and queued deployment generations act on the adapter's current binding in
+every rebind window, on develop and under any design. Non-blocking NB1-NB14.
+
+### 7.6 Merged design v2 r3
+
+Changes from v2 r2 (verbatim list):
+
+1. **Retirement is compare-and-set (K1).** A retirement carries `expected_key`. After both
+   fences, the adapter offboards the device owned by N only when `NetboxLink[N].key ==
+   expected_key` (a missing row reads as null); otherwise it answers 200 `superseded`.
+   A retirement of row M sends `expected_key = M`.
+2. **Orphan pass (K1).** The adapter inventory reports `NetboxLink[N].key` per device.
+   The link pass, for each adapter owner N with no management row and no pending
+   retirement, re-checks under N's device intent lock (L4, which management-row creation
+   for N also takes) and writes a retirement with `expected_key` set to the reported key
+   and no `management_key` (only `NetboxLink[N]` is consulted). A row created later for N
+   binds with a higher sequence or changes the key, so the orphan retirement becomes stale
+   or superseded. Devices created before v2 report a null key; the CAS on null is safe
+   because a live row for N is excluded under L4 and its first bind sets the key.
+3. **Provision mapping under both fences (K2).** A provision attempt allocates
+   `nextval('nso_link_seq')` when it is created and stores it on the tombstone. The
+   provision request carries M and that sequence. The adapter's provision mapping step
+   (`_map_provisioned_device`) locks `LinkHead[M]` and `NetboxLink[N]` in the same order,
+   refuses at or below either, advances both and sets `key = M`.
+4. **Intent control check survives takeover (K3).** The drain freezes `link_control_seq`
+   in the claim and replays it unchanged. The adapter runs replay detection before the
+   control compare, so a committed push always replays. `link_not_ready` is a proven
+   non-admission: the drain abandons the claim (`_abandon_locked`) and re-forms from
+   current state through the existing `_ABANDONED_SEND` loop (`drain.py:1643-1650`). The
+   contribution is kept.
+5. **Control sequence moves only on a control change (NB1).** `Device.control_link_seq`
+   advances only when the replaced control content differs from the stored content, so
+   no-op links do not refuse in-flight intent.
+6. **Operator actions gated (NB11, part of the refuted claim).** The plugin actions that
+   today check only `adapter_device_id` (sync, refresh, detect drift, connect, force
+   removal, generation retry and abandon) require `link_ready`. The adapter-side consumers
+   that act on the current binding (sync write-back into NetBox, queued generations) are a
+   cross-cutting gap on develop that this design does not widen; new card.
+7. **Narrowed statement (replaces the round-2 claim).** Plugin consumers that derive
+   authority from the link are gated by the source fence, `link_ready` and the intent
+   control check. Adapter consumers that act on the adapter's current binding are exposed
+   in every rebind window, independent of this design.
+8. **Fence and key rules (NB2).** A refused bind advances both fences and leaves the key.
+   A `superseded` retirement advances `LinkHead[M]` only, not `NetboxLink[N]`.
+9. **Retirement rows (NB3, NB4).** `NSOLinkRetirement` has its own lease and backoff
+   fields; restore clears them. Retirement failures are transient; M's next bind waits
+   for M's retirement and shows "Adapter link pending: retiring the previous device". A
+   pending (M, N) retirement is dropped at claim time when M's `device_id` is N again.
+10. **Instance trigger concurrency (NB5).** The `NSOInstance` trigger locks the instance
+    row `FOR UPDATE`, then counts references. The claim reads `adapter_instance_id` under
+    `FOR SHARE`; settlement compares the instance string, not only the FK.
+11. **Edits during provisioning refused (NB6).** Source and device edits are refused while
+    `onboard_status` is set or an open provision tombstone references the row.
+12. **Adapter transaction rules (NB7, NB8, NB9, first-increment notes).** Lock order:
+    device claims, `LinkHead`, `NetboxLink`, family fences, device rows, scope, settings
+    and IPs, then job admission last (its `SET LOCAL statement_timeout` must not shorten
+    the rest). The claim is released inside the effect transaction. A restart after a
+    changed candidate set releases every held claim first. `rekey_device`,
+    `offboard_device` and `set_scope` lose their inner commits and `offboard_device` its
+    own claim acquisition; they become transaction-local helpers.
+13. **Lease clock (NB10).** `link_claimed_at = clock_timestamp()` after the locks are held.
+14. **Freed identities re-request (NB12).** A settlement that frees an identity (rekey away
+    or offboard) clears `link_retry_at` on rows refused with `identity_claimed` for that
+    identity, so they retry on the next pass.
+15. **"Not a web request" (NB13).** Change 12 of r2 applies to every context that is not a
+    web request, including NetBox background jobs.
+16. **Address contract (NB14).** Settlement compares addresses without L6 locks; address
+    freshness is eventual by contract.
