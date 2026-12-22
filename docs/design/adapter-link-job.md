@@ -1101,3 +1101,111 @@ W8 (offboard by owner) and W9 (restore: scenario 21) applied.
   design, or a separate card?
 - U4. Provision cleanup deletes by bare id (`provision_lifecycle.py:357-379`). Move it to
   the owner-keyed delete here, or a separate card?
+
+### v2 round 1 (gpt-6.3-astra, effort high, on v2 r1): NOT-RATIFY
+
+Kept by the reviewer: the single adapter transaction (W1), owner-based resolution,
+durable demand, refusal kept owed (W7). Closed: family F, scenarios 1-3, 5, 7, 8, 10, 11,
+13, 14, 18-20, 24, 25. Rejected: W2, W8, W9, W10, W11, W12. New blockers J1-J11.
+Verified in session: J4 (`NSOInstance.save` builds `MutationFootprint.for_keys(())`, so it
+holds no child L5 row, `models.py:376-383`), J5 (`_drain_once` branches to
+`_deliver_direct` before `_claim_or_compact`, `drain.py:1637-1638`; the adapter reads
+current control when an intent request arrives), J6 (the importer commits a changed
+`ned_id` mid-sync, `core/importer.py:759-764`). J1, J2, J3, J7-J11 follow from the r1
+text and were accepted.
+
+### 7.5 Merged design v2 r2
+
+Changes from v2 r1 (verbatim list):
+
+1. **Two ordering keys (J1, E1, general rule of R:623-626).** Every link request carries
+   `management_key` (the management row pk) and N. The adapter keeps `LinkHead[M]` and
+   `NetboxLink[N]`, locks both in that order, refuses a sequence at or below either, and
+   advances both. A delayed request of a moved row meets `LinkHead[M]`; a delayed request
+   of another row for the same N meets `NetboxLink[N]`.
+2. **Durable retirement (J1, J2, W8).** A change of `device_id` or a delete of the
+   management row writes `NSOLinkRetirement(management_key, netbox_device_id)` in the same
+   transaction (trigger-backed). The runner for M sends the retirement before any bind for
+   the new N; a deleted row's retirement runs by itself. `DELETE
+   /api/v1/netbox-devices/{N}/link` carries M and a sequence, passes both fences, and
+   offboards the device owned by N only when `NetboxLink[N].management_key == M`; when
+   another row has bound N since, it answers 200 `superseded` and deletes nothing. The
+   bind sets `NetboxLink[N].management_key`. The heads persist after the device is gone,
+   so a create that never arrived is refused later.
+3. **No snapshot-authorized offboard (J2).** The adapter scheduler's offboard of devices
+   absent from the plugin list is deleted together with its scope and IP write. The
+   retirement protocol is the only plugin-driven offboard.
+4. **Settlement checks binding inputs (J3, B3, C5).** Record compares the target's N,
+   instance and source with the locked row. When they differ: write nothing (no mapping,
+   no banner, no backoff), release the claim, return `SUPERSEDED`; the row stays owed. When
+   only control inputs differ, the mapping write is valid and `link_served =
+   target.request` (the row stays owed for the newer request).
+5. **Source fence at the database (J3).** The demand trigger also sets
+   `source_rekey_pending = True` and clears `link_retry_at` when `device_id`,
+   `nso_instance_id` or `nso_device_name` change, so a raw update cannot skip the fence. Any
+   input change clears `link_retry_at`.
+6. **Instance correction refused while referenced (J4; W12 reverts to v1 r3 change 3).**
+   `NSOInstance.adapter_instance_id` cannot change while any management row references the
+   instance: model validation plus a `BEFORE UPDATE` trigger. A correction moves the rows
+   to a corrected instance, which is an ordinary source change of each row. This needs no
+   instance membership lock and leaves provision tombstones untouched.
+7. **One delivery readiness predicate (J5, J9).** `link_ready(mgmt)`: mapped, `link_served
+   == link_requested`, `source_rekey_pending` false, `onboard_status == ""`. Used by
+   `_claim_locked` (claim and takeover), `_deliver_direct`, and switching preparation.
+   Intent producers no longer return early when `adapter_device_id` is null
+   (`signals.py:1255-1263`): the contribution is persisted and parks until ready (U3).
+8. **Adapter-side control check for intent (J5, W10 rejected).** The link endpoint stores
+   `Device.control_link_seq` (the sequence of the link that set the current control). The
+   plugin records it at settlement (`link_control_seq`) and every intent request carries
+   it. Intent admission compares it under the device document lock; a mismatch answers 409
+   `link_not_ready`, a proven no-effect refusal that the drain parks and never dissolves.
+9. **Device execution claim (J6, U1).** The link endpoint and the retirement endpoint
+   acquire the existing device execution claim for every existing device they touch:
+   discover candidates, take the claims in ascending device id with a bounded wait (409
+   `device_busy`, transient), then the effect transaction: `LinkHead[M]`, `NetboxLink[N]`,
+   family fences, device rows; re-resolve, and restart when the candidate set changed. A
+   fresh insert creates the device and its claim in the same transaction (the provision
+   pattern, `core/onboarding.py:479-537`).
+10. **Transition evidence from local state (J7).** Settlement derives invalidation by
+    comparing the confirmed `(device_id, source_epoch)` and the adapter incarnation with
+    the row's last accepted values, not from the response flags. Any difference:
+    `invalidate_delivery_baselines`, `_invalidate_source_admissions`, and the reset marker
+    retargeted to the confirmed epoch.
+11. **Restore arithmetic and adapter restore (J8).** Plugin restore step (f):
+    `link_requested = link_requested + 1`, clear claims and `link_retry_at`, fence every
+    mapped row. Adapter restore is an explicit procedure: restore the database, rotate the
+    store incarnation before the adapter admits writes. The plugin's adoption of a new
+    incarnation requests a link for every row and invalidates delivery baselines and
+    receipts evidence for that adapter.
+12. **No nested execution in budgeted jobs (J10).** Inside a budgeted system job the save
+    hook does nothing; the job's own link pass runs the work. The fast path and its
+    follow-on outbox kick run only in web requests.
+13. **Retry reports two facts (J11).** `LinkRun` carries the adapter outcome (linked,
+    refused, failed, uncertain, superseded) and whether it was recorded; Retry messages
+    cover each combination.
+14. **Provision cleanup (U4).** The bare-id `DELETE /api/v1/devices/{id}` stays for
+    provision cleanup only (an OpenGrep rule limits its caller to `provision_lifecycle`).
+    Its reused-id risk exists on develop today and is not widened; it goes to a new card.
+15. **Address inputs (U2).** Settlement compares the locked effective addresses with the
+    target; a difference keeps demand (bump). After a served link, an in-place IP edit
+    converges through the control audit: the contract states eventual address convergence
+    for that one path.
+16. **Non-blocking.** N1: an existing queued winner is a successful admission; exhausted
+    admission returns 503 and the link stays owed. N2: `active_oob_conflict` and
+    `conflict/retry` are transient with backoff; `identity_claimed` and
+    `identity_leftover` are operator refusals. N3: the migration makes every existing row
+    owed once; DB guards cover counter monotonicity; token and target invariants are
+    tested through the settlement API. N4: candidates are re-queried after inventory,
+    with the rotation kept.
+
+**Out of this design, new cards:** the adapter's `_scheduled_intent_reconcile` full
+replace of interface intent (an intent-ordering defect on develop, not part of the link);
+provision cleanup by bare id (change 14).
+
+**Claim for round 2 (not yet REFUTED, the reviewer decides).** J3's strict AC6 part: an
+old request that the adapter executes after a source edit commits, but before the new
+request, leaves the adapter bound to the old source until the new request runs. Every
+consumer is gated during that interval: the source fence blocks reads, `link_ready`
+blocks delivery, and change 8 blocks intent admission. The design accepts the transient
+state instead of S's control-resolution interlock, which blocks operator edits during an
+adapter outage. Reopen if a consumer that does not check these gates is found.
