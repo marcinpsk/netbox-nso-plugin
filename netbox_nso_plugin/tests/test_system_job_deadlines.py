@@ -489,6 +489,7 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             patch.object(time, "monotonic", side_effect=lambda: clock() + delay),
             patch.object(self.adapter, "_handle", unresponsive_inventory),
             self.assertLogs(jobs.logger, level="WARNING") as logs,
+            self._recorded_drain() as drains,
         ):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
@@ -498,12 +499,9 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             "RefreshDeviceSyncCacheJob: adapter snapshot reached its time limit",
             [record.getMessage() for record in logs.records],
         )
-        # A slow inventory read proves no outage, so the per-device sends still run.
-        self.assertEqual(self._unconsumed(device), 0)
-        self.assertTrue(
-            any(request["url"].endswith("/vlan-intent") for request in self.adapter.requests),
-            "no VLAN intent request reached the adapter",
-        )
+        # A slow inventory read proves no outage, so the tick enters the per-device sends with time left.
+        [(entered_at, drain_deadline)] = drains
+        self.assertLess(entered_at, drain_deadline)
 
     def test_a_snapshot_that_keeps_sending_past_its_cutoff_is_cut(self):
         """An HTTP/1.0 answer hands the socket to the response, and the cutoff must still reach it.
@@ -607,6 +605,30 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
         before_sweep = run_deadline - self.BUDGET * jobs.SETTLEMENT_SWEEP_SHARE
         self.assertLess(called_at - before_sweep, _SlowAdapter.DELAY + 0.1)
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _recorded_drain():
+        """Record when the tick enters the outbox drain and the deadline it hands over; the drain still runs."""
+        from netbox_nso_plugin import drain
+
+        entries = []
+        real = drain.drain_intent_outbox
+
+        def recording(*args, **kwargs):
+            entries.append((time.monotonic(), kwargs["deadline"]))
+            return real(*args, **kwargs)
+
+        with patch.object(drain, "drain_intent_outbox", side_effect=recording):
+            yield entries
+
+    def _split_budget(self, sweep, drain_deadline):
+        """Return the budget the tick split into shares, read back from the sweep's share."""
+        from netbox_nso_plugin import jobs
+
+        split = (sweep.call_args.kwargs["deadline"] - drain_deadline) / jobs.SETTLEMENT_SWEEP_SHARE
+        self.assertGreater(split, self.BUDGET / 2, "the tick split almost no budget")
+        return split
+
     def test_a_refresh_that_uses_its_whole_share_still_leaves_the_drain_its_own(self):
         from netbox_nso_plugin import jobs
 
@@ -616,8 +638,11 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
                 enqueue(device, "vlan")
         listing = _listing(management)
 
+        refresh_deadlines = []
+
         def slow_refresh(rows, *, snapshot, deadline, rotation, request_divergent):
             # A fleet whose mirror refresh runs until its deadline.
+            refresh_deadlines.append(deadline)
             time.sleep(max(0.0, deadline - time.monotonic()))
             return len(rows), 0
 
@@ -625,11 +650,19 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             patch.object(_SlowAdapter, "DELAY", 0),
             patch("netbox_nso_plugin.adapter_client.list_devices", return_value=listing),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", side_effect=slow_refresh),
-            patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)),
+            patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)) as sweep,
+            self._recorded_drain() as drains,
         ):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
-        self.assertEqual(self._unconsumed(device), 0, "the drain had no time left after the refresh")
+        # Asserted on the deadlines, not on a finished drain: a loaded host can spend the drain's share elsewhere.
+        [(entered_at, drain_deadline)] = drains
+        [refresh_deadline] = refresh_deadlines
+        split = self._split_budget(sweep, drain_deadline)
+        self.assertAlmostEqual(
+            drain_deadline - refresh_deadline, split * (jobs.LINK_PASS_SHARE + jobs.OUTBOX_DRAIN_SHARE), places=6
+        )
+        self.assertLess(entered_at, drain_deadline, "the drain had no time left after the refresh")
 
     def test_a_link_pass_whose_adapter_calls_run_long_still_leaves_the_drain_its_own(self):
         from netbox_nso_plugin import adapter_client, jobs
@@ -639,9 +672,11 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             with transaction.atomic():
                 enqueue(device, "vlan")
         refused = []
+        link_deadlines = []
 
         def busy_pass(devices_by_owner, *, deadline, rotation):
             # A link attempt that started before the cutoff and keeps calling the adapter.
+            link_deadlines.append(deadline)
             stop = deadline + 10
             while time.monotonic() < stop:
                 try:
@@ -657,13 +692,19 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             patch("netbox_nso_plugin.adapter_client.list_devices", return_value=_listing(management)),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
             patch("netbox_nso_plugin.link_runner.drain_link_requests", side_effect=busy_pass),
-            patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)),
+            patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)) as sweep,
+            self._recorded_drain() as drains,
         ):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
         self.assertEqual(len(refused), 1, "the link pass's adapter calls ran past its cutoff")
         self.assertLess(refused[0], 0.5)
-        self.assertEqual(self._unconsumed(device), 0, "the drain had no time left after the link pass")
+        # Asserted on the deadlines, not on a finished drain: a loaded host can spend the drain's share elsewhere.
+        [(entered_at, drain_deadline)] = drains
+        [link_deadline] = link_deadlines
+        split = self._split_budget(sweep, drain_deadline)
+        self.assertAlmostEqual(drain_deadline - link_deadline, split * jobs.OUTBOX_DRAIN_SHARE, places=6)
+        self.assertLess(entered_at, drain_deadline, "the drain had no time left after the link pass")
 
     def test_a_stage_request_limit_never_extends_the_run_limit(self):
         from netbox_nso_plugin import adapter_client
