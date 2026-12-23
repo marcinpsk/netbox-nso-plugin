@@ -238,10 +238,16 @@ def _adapter_error_context(mgmt, exc):
     When that request finds that a newer link recorded another adapter device, the 404 named the
     old device, and the tab shows no error.
     """
+    from . import link_runner
+
     if exc.code == "not_found":
         fetched = mgmt.adapter_device_id
         _serving_adapter_device(mgmt, None)
-        if mgmt.adapter_device_id != fetched:
+        # A fresh read: the request reloads nothing when the row already owed its link.
+        current = NSODeviceManagement.objects.filter(pk=mgmt.pk).values_list("adapter_device_id", flat=True).first()
+        if current != fetched:
+            if current is not None:
+                mgmt.refresh_from_db(fields=link_runner.LINK_RELOAD_FIELDS)
             return None, None
     return public_error_message(exc), exc.code
 

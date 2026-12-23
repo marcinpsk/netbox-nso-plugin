@@ -404,6 +404,24 @@ class TestDivergence(_PassCase):
         self.assertEqual(response.status_code, 200)
         self.assertLess(time.monotonic() - started, 8)
 
+    def test_the_reload_carries_the_reset_marker_a_newer_link_wrote(self):
+        """A newer link that armed the source-reset marker reaches the page with that marker."""
+        stale = self._served_read()
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(reset_pending_source_epoch=7)
+        self.assertTrue(link_runner.request_divergent_link(stale))
+        self.assertEqual(stale.reset_pending_source_epoch, 7)
+
+    def test_a_pass_past_its_deadline_reads_nothing(self):
+        """No stage of the pass starts after the deadline, not even its first plain read."""
+        from django.test.utils import CaptureQueriesContext
+
+        rows = [self._served_read()]
+        by_owner = link_runner.index_by_owner(self.adapter.inventory())
+        with CaptureQueriesContext(connection) as queries:
+            result = link_runner.drain_link_requests((rows, None, by_owner), deadline=time.monotonic() - 1, rotation={})
+        self.assertEqual([query["sql"] for query in queries.captured_queries], [])
+        self.assertEqual((result.requested, result.orphaned, result.retired, result.linked), (0, 0, 0, 0))
+
     def test_a_table_lock_queued_behind_the_request_does_not_hold_its_reload(self):
         """An ACCESS EXCLUSIVE lock that queues behind the request's transaction cannot hold the row reload."""
         queued = threading.Event()

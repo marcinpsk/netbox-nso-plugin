@@ -57,19 +57,24 @@ MAX_PENDING_ORPHAN_RETIREMENTS = 10
 MAX_ORPHAN_WRITES_PER_PASS = 10
 #: How long an automatic link request waits for a lock, in a page render and in the periodic pass.
 DIVERGENT_REQUEST_LOCK_SECONDS = 2
-#: The row fields an automatic link request reloads: the link state and the adapter device it names.
-_LINK_RELOAD_FIELDS = (
+#: The row fields an automatic link request reloads: every field a claim or a record writes.
+LINK_RELOAD_FIELDS = (
     "onboard_status",
     "link_requested",
     "link_served",
     "link_claim_token",
     "link_claimed_at",
+    "link_target",
     "link_retry_at",
+    "link_bound",
+    "link_control_seq",
     "adapter_link_error",
+    "adapter_link_attempted_at",
     "adapter_device_id",
     "adapter_source_epoch",
+    "source_epoch_aware",
     "source_rekey_pending",
-    "link_control_seq",
+    "reset_pending_source_epoch",
 )
 _ADDRESS_ATTEMPTS = 3
 _NEVER = datetime.datetime.min.replace(tzinfo=datetime.UTC)
@@ -334,7 +339,7 @@ def request_divergent_link(management) -> bool:
             NSODeviceManagement.objects.filter(pk=management.pk).update(link_requested=F("link_requested") + 1)
         # In the transaction: a table lock queued behind it cannot hold the reload after the commit.
         try:
-            management.refresh_from_db(fields=_LINK_RELOAD_FIELDS)
+            management.refresh_from_db(fields=LINK_RELOAD_FIELDS)
         except NSODeviceManagement.DoesNotExist:
             logger.info("Management row %s was deleted during its link check", management.pk)
         with connection.cursor() as cursor:
@@ -1000,13 +1005,21 @@ def drain_link_requests(snapshot: tuple, *, deadline: float, rotation: dict) -> 
 
     rows, _by_id, devices_by_owner = snapshot
     result = LinkPassResult()
-    if devices_by_owner is not None:
+
+    def in_time() -> bool:
+        # Each stage starts with plain reads, which no lock bound limits: none starts after the deadline.
+        return time.monotonic() < deadline
+
+    if devices_by_owner is not None and in_time():
         result.requested = _request_divergent(rows, devices_by_owner, deadline=deadline)
-        with skipped_on_lock_timeout("Link pass skipped its orphan pass"):
-            result.orphaned = _write_orphan_retirements(devices_by_owner, deadline=deadline)
+        if in_time():
+            with skipped_on_lock_timeout("Link pass skipped its orphan pass"):
+                result.orphaned = _write_orphan_retirements(devices_by_owner, deadline=deadline)
     budget = RetirementBudget()
-    result.retired = _run_due_retirements(deadline, budget)
-    result.linked = _run_owed_links(deadline, rotation, budget)
+    if in_time():
+        result.retired = _run_due_retirements(deadline, budget)
+    if in_time():
+        result.linked = _run_owed_links(deadline, rotation, budget)
     return result
 
 
