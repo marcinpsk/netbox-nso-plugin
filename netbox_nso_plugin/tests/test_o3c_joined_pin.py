@@ -45,7 +45,7 @@ def _adapter_commit_from_workflow() -> str:
     return match.group(1)
 
 
-_ADAPTER_RUNTIME_DIGEST = "5b06d7db1e297f99ee882452ba35cba5845325d39b81d809b7d393308000495e"
+_ADAPTER_RUNTIME_DIGEST = "dbb7c0bd47b3a5b61e901ad12627aa1e4446d56aece66c967b0c01e4f4df32b3"
 _ADAPTER_ROOT = Path(
     os.environ.get("NSO_JOINED_ADAPTER_ROOT", Path(__file__).resolve().parents[2].parent / ".o3c-adapter")
 )
@@ -94,10 +94,13 @@ class _AdapterWireSession(LoopbackOnlySession):
     allowed_port: int | None = None
     records: list[dict] = []
     lock = threading.Lock()
+    #: When set, a request it matches fails before it leaves the plugin, as a dropped connection.
+    refuse = None
 
     @classmethod
     def reset(cls, port: int) -> None:
         cls.allowed_port = port
+        cls.refuse = None
         with cls.lock:
             cls.records = []
 
@@ -112,16 +115,20 @@ class _AdapterWireSession(LoopbackOnlySession):
         if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port != self.allowed_port:
             raise requests.exceptions.ConnectionError("adapter network blocked outside the O3c listener")
         body = request.body.decode() if isinstance(request.body, bytes) else request.body
+        record = {
+            "method": request.method,
+            "url": request.url,
+            "headers": dict(request.headers),
+            "body": json.loads(body) if body else None,
+            "status": None,
+        }
         with self.lock:
-            self.records.append(
-                {
-                    "method": request.method,
-                    "url": request.url,
-                    "headers": dict(request.headers),
-                    "body": json.loads(body) if body else None,
-                }
-            )
-        return super().send(request, **kwargs)
+            self.records.append(record)
+        if self.refuse is not None and self.refuse(record):
+            raise requests.exceptions.ConnectionError("the joined test dropped this request before the adapter")
+        response = super().send(request, **kwargs)
+        record["status"] = response.status_code
+        return response
 
 
 class _RestconfState:
@@ -715,8 +722,16 @@ class TestO3CJoinedCrossRepositoryPin(_CascadeFlushMixin, IntentPushResetMixin, 
         self.addCleanup(self.environment.restconf.unavailable_reads.clear)
         self.addCleanup(self.environment.restconf.refused_svi_devices.clear)
 
+    def _run_link(self, management):
+        """Run one real link attempt against the pinned adapter and require its recorded success."""
+        from netbox_nso_plugin.link_runner import LinkResult, run_link
+
+        run = run_link(management.pk, deadline=time.monotonic() + 60)
+        assert (run.result, run.recorded) == (LinkResult.LINKED, True), run
+        management.refresh_from_db()
+        return management
+
     def _link(self, device, instance, name: str):
-        from netbox_nso_plugin import adapter_client
         from netbox_nso_plugin.models import NSODeviceManagement
 
         management = NSODeviceManagement.objects.create(
@@ -726,26 +741,14 @@ class TestO3CJoinedCrossRepositoryPin(_CascadeFlushMixin, IntentPushResetMixin, 
             manage_routing=True,
             manage_static=True,
             sync_before_apply=False,
-            onboard_status="provisioning",
         )
-        linked = adapter_client.onboard_device(instance.adapter_instance_id, name, device.pk)
-        adapter_client.set_scope(linked["id"], [], auto_apply=False, sync_before_apply=False)
-        NSODeviceManagement.objects.filter(pk=management.pk).update(
-            adapter_device_id=linked["id"],
-            adapter_source_epoch=linked.get("source_epoch"),
-            source_epoch_aware=linked.get("source_epoch") is not None,
-            onboard_status="",
-        )
-        management.refresh_from_db()
-        return management
+        return self._run_link(management)
 
     def _enable_auto_apply(self, management) -> None:
-        from netbox_nso_plugin import adapter_client
         from netbox_nso_plugin.models import NSODeviceManagement
 
-        adapter_client.set_scope(management.adapter_device_id, [], auto_apply=True, sync_before_apply=False)
         NSODeviceManagement.objects.filter(pk=management.pk).update(auto_apply=True, sync_before_apply=False)
-        management.refresh_from_db()
+        self._run_link(management)
 
     def _terminal_job(self, adapter_device_id: int, job_type: str, *, after_id: int = 0):
         from netbox_nso_plugin import adapter_client
@@ -1050,7 +1053,12 @@ class TestO3CJoinedCrossRepositoryPin(_CascadeFlushMixin, IntentPushResetMixin, 
         validate_provision_evidence(evidence, terminal_required=True)
         assert evidence["status"] == "succeeded", evidence
         assert evidence["result"]["ok"] is True, evidence
-        assert evidence["result"]["device_id"] is None, "the plugin sends no netbox_device_id"
+        assert admission["body"]["netbox_device_id"] == device.pk
+        assert admission["body"]["link_seq"] == tombstone.link_seq
+        mapped = evidence["result"]["device_id"]
+        assert type(mapped) is int and mapped > 0, evidence
+        [listed] = [row for row in adapter_client.list_devices() if row["netbox_device_id"] == device.pk]
+        assert listed["link_key"] == {"kind": "provision", "provision_attempt_id": str(attempt_id)}
         assert str(evidence["job_id"]) == tombstone.adapter_job_id == onboarded["job_id"]
 
         callback = _wait_until(
@@ -1074,6 +1082,11 @@ class TestO3CJoinedCrossRepositoryPin(_CascadeFlushMixin, IntentPushResetMixin, 
         assert tombstone.terminal_evidence == evidence
         assert management.onboard_status == ""
         assert management.onboard_steps == evidence["result"]["steps"]
+        assert management.link_owed
+        self._run_link(management)
+        assert management.adapter_device_id == mapped, "the first bind keeps the provisioned device"
+        [listed] = [row for row in adapter_client.list_devices() if row["netbox_device_id"] == device.pk]
+        assert listed["link_key"] == {"kind": "management", "management_key": management.pk}
 
         host, port = self.environment.restconf_server.server_address[:2]
         device_path = f"{_NSO_DEVICE_PATH}{quote(management.nso_device_name, safe='')}"
@@ -1091,6 +1104,86 @@ class TestO3CJoinedCrossRepositoryPin(_CascadeFlushMixin, IntentPushResetMixin, 
                 assert response.status == 404, (method, path, response.status)
             finally:
                 client.close()
+
+    def test_a_link_binds_retires_and_reports_its_fence_through_the_pinned_adapter(self):
+        """#1930 contract: bind, inventory key, link fence, retirement, and a replayed bind."""
+        from netbox_nso_plugin import adapter_client, link_runner
+        from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOLinkRetirement
+
+        instance = NSOInstance.objects.create(name="o3c-link", adapter_instance_id="o3c-pin")
+        device = make_device("link-contract")
+        management = self._link(device, instance, "link-contract")
+        [bind] = [
+            record
+            for record in _AdapterWireSession.snapshot()
+            if record["method"] == "PUT" and urlparse(record["url"]).path.endswith(f"/netbox-devices/{device.pk}/link")
+        ]
+        seq = int(bind["headers"]["X-Link-Seq"])
+        assert management.link_control_seq == seq, "a create moves control_link_seq"
+        [listed] = [row for row in adapter_client.list_devices() if row["netbox_device_id"] == device.pk]
+        assert listed["id"] == management.adapter_device_id
+        assert listed["link_key"] == {"kind": "management", "management_key": management.pk}
+        assert adapter_client.get_link_fence() >= seq
+
+        replay = adapter_client.link_device(device.pk, bind["body"], link_seq=seq)
+        assert replay["device_id"] == management.adapter_device_id, "an equal sequence replays the stored answer"
+        noop = link_runner.request_link(management.pk)
+        assert noop is not None
+        self._run_link(management)
+        assert management.link_control_seq == seq, "a no-op link keeps control_link_seq"
+
+        NSODeviceManagement.objects.get(pk=management.pk).delete()
+        [retirement] = NSOLinkRetirement.objects.filter(netbox_device_id=device.pk)
+        run = link_runner.run_retirement(retirement.pk, deadline=time.monotonic() + 60)
+        assert (run.complete, run.outcome) == (True, "retired"), run
+        assert not [row for row in adapter_client.list_devices() if row["netbox_device_id"] == device.pk]
+
+    def test_a_refused_link_keeps_the_row_owed_with_the_adapters_reason(self):
+        from netbox_nso_plugin import link_runner
+        from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
+
+        instance = NSOInstance.objects.create(name="o3c-refused", adapter_instance_id="o3c-pin")
+        self._link(make_device("link-holder"), instance, "contested-name")
+        contender = NSODeviceManagement.objects.create(
+            device=make_device("link-contender"), nso_instance=instance, nso_device_name="contested-name"
+        )
+        run = link_runner.run_link(contender.pk, deadline=time.monotonic() + 60)
+        assert (run.result, run.recorded) == (link_runner.LinkResult.REFUSED, True), run
+        contender.refresh_from_db()
+        assert contender.link_owed and contender.adapter_device_id is None
+        assert "another NetBox device" in contender.adapter_link_error
+
+    def test_a_delivery_formed_under_old_control_is_refused_then_reformed(self):
+        """#1930 acceptance 4: the pinned adapter answers link_not_ready and admits the re-formed delivery."""
+        from netbox_nso_plugin import drain
+        from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
+
+        from ._outbox_case import own_vlan, state_of
+
+        instance = NSOInstance.objects.create(name="o3c-control", adapter_instance_id="o3c-pin")
+        management = self._link(make_device("link-control"), instance, "link-control")
+        old = management.link_control_seq
+        own_vlan(management, 211, "ctl")
+        _AdapterWireSession.refuse = lambda record: urlparse(record["url"]).path.endswith("/vlan-intent")
+        assert drain.drain_key(management.device_id, "vlan") == drain.FAILED
+        assert state_of(management.device, "vlan").claim_link_control_seq == old
+        _AdapterWireSession.refuse = None
+        NSODeviceManagement.objects.filter(pk=management.pk).update(manage_description=True)
+        self._run_link(management)
+        assert management.link_control_seq > old, "a control change moves control_link_seq"
+
+        assert drain.drain_key(management.device_id, "vlan") == drain.SUCCEEDED
+
+        puts = [
+            record
+            for record in _AdapterWireSession.snapshot()
+            if record["method"] == "PUT" and urlparse(record["url"]).path.endswith("/vlan-intent")
+        ]
+        sent = [(int(record["headers"]["X-Link-Control-Seq"]), record["status"]) for record in puts]
+        assert sent == [(old, None), (old, 409), (management.link_control_seq, 200)], sent
+        assert self.environment.query_store(
+            "SELECT vlan_id FROM vlan_intent WHERE device_id = %s", [management.adapter_device_id]
+        ) == [(211,)]
 
     def test_one_joined_edit_retracts_only_the_removed_device_and_settles_the_retained_device(self):
         from netbox_nso_plugin import drain

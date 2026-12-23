@@ -47,13 +47,10 @@ class TestApplyRefusalSealing(TestCase):
 
         device = _make_device(tag)
         inst, _ = NSOInstance.objects.get_or_create(name=f"{tag}-inst", defaults={"adapter_instance_id": f"{tag}-inst"})
-        with patch("netbox_nso_plugin.signals._sync_committed_scope_to_adapter"):
-            return NSODeviceManagement.objects.create(
-                device=device,
-                nso_instance=inst,
-                nso_device_name=f"nso-{tag}",
-                adapter_device_id=adapter_device_id,
-            )
+        from ._link_case import mark_link_served
+
+        management = NSODeviceManagement.objects.create(device=device, nso_instance=inst, nso_device_name=f"nso-{tag}")
+        return mark_link_served(management, adapter_device_id=adapter_device_id)
 
     def test_the_refusal_handler_never_serializes_the_exception(self):
         """The ApplyRefused handler rebuilds its wording; the exception reaches only the log."""

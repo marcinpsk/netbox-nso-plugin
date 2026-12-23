@@ -168,6 +168,10 @@ SELECT EXISTS (
     SELECT 1 FROM netbox_nso_plugin_nsodevicemanagement
     WHERE device_id = %(device)s
       AND xmax IN (SELECT transactionid FROM pg_locks WHERE locktype = 'transactionid' AND pid = pg_backend_pid())
+    UNION ALL
+    SELECT 1 FROM netbox_nso_plugin_nsoprovisiontombstone
+    WHERE netbox_device_id = %(device)s
+      AND xmax IN (SELECT transactionid FROM pg_locks WHERE locktype = 'transactionid' AND pid = pg_backend_pid())
 ) AND NOT EXISTS (
     SELECT 1 FROM pg_locks
     WHERE locktype = 'advisory' AND pid = pg_backend_pid() AND granted
@@ -178,11 +182,12 @@ SELECT EXISTS (
 
 @pytest.fixture(autouse=True)
 def _device_lock_before_management_row():
-    """Fail a test whose code asks for a device intent lock (L4) while it holds that device's management row (L5).
+    """Fail a test whose code asks for a device intent lock (L4) after it locked that device's management row or tombstone.
 
+    #1930 rule A puts L4 before every provision tombstone lock, as before the management row (L5).
     Limits: it sees only exercised paths, only row locks this transaction took with FOR UPDATE/SHARE
     (xmax is one of its own transaction ids, so a plain UPDATE or a multixact lock is not seen), and
-    only the management row of the device being locked.
+    only the rows of the device being locked.
     """
     from django.db import connection
 
@@ -197,7 +202,9 @@ def _device_lock_before_management_row():
                 params = {"device": int(device_id), "namespace": apply_state._DEVICE_INTENT_LOCK_NAMESPACE}
                 cursor.execute(_MANAGEMENT_ROW_LOCKED_WITHOUT_DEVICE_LOCK, params)
                 if cursor.fetchone()[0]:
-                    violations.append(f"device {device_id}: L4 requested while its management row is locked")
+                    violations.append(
+                        f"device {device_id}: L4 requested while its management row or tombstone is locked"
+                    )
         try:
             return original(device_id)
         except apply_state.LockOrderViolation as exc:

@@ -4059,3 +4059,63 @@ def stamp_link_after_failure(management, now):
                 _mirror_management(management, adapter_link_attempted_at=now)
             except Exception:
                 log_failure()
+
+
+def link_send_outside_the_runner(adapter_client, netbox_device_id, body, seq):
+    # ruleid: nso-link-send-outside-runner
+    adapter_client.link_device(netbox_device_id, body, link_seq=seq)
+    # ruleid: nso-link-send-outside-runner
+    link_device(netbox_device_id, body, link_seq=seq)
+    # ruleid: nso-link-send-outside-runner
+    adapter_client.unlink_device(netbox_device_id, body, link_seq=seq)
+    # ruleid: nso-link-send-outside-runner
+    unlink_device(netbox_device_id, body, link_seq=seq)
+    # ok: nso-link-send-outside-runner
+    adapter_client.get_link_fence()
+    # ok: nso-link-send-outside-runner
+    link_runner.run_link(netbox_device_id, deadline=seq)
+
+
+def link_record_outside_the_runner(row, rows, message):
+    # ruleid: nso-link-record-outside-runner
+    row.link_served = 3
+    # ruleid: nso-link-record-outside-runner
+    row.link_claim_token = ""
+    # ruleid: nso-link-record-outside-runner
+    row.link_control_seq = 9
+    # ruleid: nso-link-record-outside-runner
+    row.adapter_link_error = message
+    # ruleid: nso-link-record-outside-runner
+    rows.update(link_served=3)
+    # ruleid: nso-link-record-outside-runner
+    rows.update(link_claim_token="", link_claimed_at=None)
+    # ruleid: nso-link-record-outside-runner
+    rows.update(link_control_seq=9)
+    # ruleid: nso-link-record-outside-runner
+    rows.update(adapter_link_error=message)
+    # ruleid: nso-link-record-outside-runner
+    update_mirror_fields(row, adapter_link_error=message)
+    # ruleid: nso-link-record-outside-runner
+    intent_state.update_mirror_fields(row, adapter_link_error=message)
+    # ok: nso-link-record-outside-runner
+    rows.update(last_sync_status="succeeded")
+    # ok: nso-link-record-outside-runner
+    error = row.adapter_link_error
+
+
+def link_request_direct_bump(row, rows):
+    # ruleid: nso-link-request-direct-bump
+    rows.update(link_requested=F("link_requested") + 1)
+    # ruleid: nso-link-request-direct-bump
+    row.link_requested = 4
+    # ok: nso-link-request-direct-bump
+    link_runner.request_link(row.pk)
+
+
+def bare_device_delete(adapter_client, device_id):
+    # ruleid: nso-bare-device-delete-outside-provision
+    adapter_client.delete_provisioned_device(device_id)
+    # ruleid: nso-bare-device-delete-outside-provision
+    delete_provisioned_device(device_id)
+    # ok: nso-bare-device-delete-outside-provision
+    adapter_client.get_device(device_id)

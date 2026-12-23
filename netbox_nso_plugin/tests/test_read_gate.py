@@ -45,13 +45,12 @@ def _make_device(name):
 
 
 def _make_mgmt(device, adapter_device_id=None):
+    from ._link_case import mark_link_served
+
     inst, _ = NSOInstance.objects.get_or_create(name="rg-inst", defaults={"adapter_instance_id": "rg-inst"})
-    return NSODeviceManagement.objects.create(
-        device=device,
-        nso_instance=inst,
-        nso_device_name=device.name,
-        adapter_device_id=adapter_device_id if adapter_device_id is not None else device.pk,
-    )
+    management = NSODeviceManagement.objects.create(device=device, nso_instance=inst, nso_device_name=device.name)
+    adapter_device_id = adapter_device_id if adapter_device_id is not None else device.pk
+    return mark_link_served(management, adapter_device_id=adapter_device_id, source_epoch=None)
 
 
 #: Incarnation fixtures — UUIDs with distinct borns (the born ORDER is what matters).
@@ -1455,7 +1454,7 @@ class TestQueuedCarrierArbiter(TestCase):
 
 class TestOrchestratedOverwrites(_CascadeFlushMixin, TransactionTestCase):
     def setUp(self):
-        with patch("netbox_nso_plugin.signals._sync_committed_scope_to_adapter"), transaction.atomic():
+        with transaction.atomic():
             self.mgmt = _make_mgmt(_make_device(f"rg-orch-{uuid.uuid4().hex[:8]}"))
         self.epoch = self.mgmt.adapter_device_id
         self.conn = _redis()

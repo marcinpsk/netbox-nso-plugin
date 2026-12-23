@@ -65,7 +65,8 @@ class NSODeviceManagementTable(NetBoxTable):
     nso_instance = tables.Column(linkify=True)
     nso_device_name = tables.Column()
     last_sync_at = columns.DateTimeColumn()
-    last_sync_status = tables.Column()
+    # Rendered for an empty status too: the link state outranks a status the adapter never reported.
+    last_sync_status = tables.Column(empty_values=())
 
     class Meta(NetBoxTable.Meta):
         model = NSODeviceManagement
@@ -104,6 +105,8 @@ class NSODeviceManagementTable(NetBoxTable):
                 '<span class="badge text-bg-danger" title="{}">Adapter link failed</span>',
                 record.adapter_link_error,
             )
+        if record.link_owed:
+            return format_html('<span class="badge text-bg-info">{}</span>', "Adapter link pending")
         if not value:
             return "—"
         css = "badge text-bg-" + _SYNC_STATUS_COLOR.get(value, "info")

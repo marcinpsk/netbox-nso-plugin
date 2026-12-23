@@ -131,6 +131,8 @@ BOUNDARY_REJECTION = "validation_error"
 #: The adapter's delivery conflicts (api-contract "Delivery conflicts"): raised after receipt
 #: admission and rolled back, so the request had no effect and its replay meets the same refusal.
 DELIVERY_CONFLICTS = ("apply_unexecutable", "interface_proof_conflict")
+#: The adapter refused a new delivery formed under another link control state (#1930).
+LINK_NOT_READY = "link_not_ready"
 #: How long a refused request that carries deletion authority waits before the tick resends it.
 #: It cannot wait for Apply: a store-only push refuses while deletion authority is queued.
 REFUSED_RETRY = datetime.timedelta(hours=1)
@@ -238,6 +240,8 @@ class Claim:
     marking_mode: str
     rendered: object
     replayed: bool = False
+    #: The link control sequence the claim was formed under (#1930); every send carries it.
+    link_control_seq: int | None = None
 
     def __post_init__(self):
         ClaimFlags(self.mode, self.marking_mode, self.mark_any, False)
@@ -463,7 +467,7 @@ def _claim_after_audit(device_id, scope, *, mode, force) -> Claim | None:
 
 
 def _claim_locked(device_id, scope, mode, force) -> Claim | None:
-    from .models import NSODeviceManagement
+    from .models import LINK_READY, NSODeviceManagement
 
     state = _lock_state(device_id, scope)
     now = _db_now()
@@ -490,11 +494,11 @@ def _claim_locked(device_id, scope, mode, force) -> Claim | None:
     mgmt = (
         NSODeviceManagement.objects.select_for_update(of=("self",))
         .order_by()
-        .filter(device_id=device_id, adapter_device_id__isnull=False)
+        .filter(LINK_READY, device_id=device_id)
         .first()
     )
     if mgmt is None:
-        # Unmanaged or unlinked: the work keeps, and the link repair owns getting an id back.
+        # Unmanaged, or its link is owed or fenced: the work keeps until the link is served (#1930).
         state.save()
         return None
 
@@ -551,6 +555,10 @@ def _takeover(state, mgmt, now) -> Claim | None:
         )
         _abandon_locked(state)
         return None
+    if state.claim_link_control_seq is None:
+        raise ProtocolViolation(
+            f"push_seq {state.push_seq} for {state.device_id}/{state.scope} has no link control sequence"
+        )
     state.claimed_at = now
     state.save()
     logger.info("taking over push_seq %s for %s/%s", state.push_seq, state.device_id, state.scope)
@@ -569,6 +577,7 @@ def _takeover(state, mgmt, now) -> Claim | None:
         marking_mode=flags.marking_mode,
         rendered=rendered,
         replayed=True,
+        link_control_seq=state.claim_link_control_seq,
     )
 
 
@@ -652,6 +661,7 @@ def _form(state, mgmt, now, mode, force) -> Claim | None:
     flags = ClaimFlags(mode, marking_mode, mark_any, bool(force))
     state.claim_flags = flags.as_json()
     state.claim_revision = revision
+    state.claim_link_control_seq = mgmt.link_control_seq
     state.queued_deletions = []
     _capture_claim(state, mgmt, rendered, mode, deletions, marking_mode, entry_ids=entry_ids, mark_any=flags.mark_any)
     state.save()
@@ -669,6 +679,7 @@ def _form(state, mgmt, now, mode, force) -> Claim | None:
         mode=flags.mode,
         marking_mode=flags.marking_mode,
         rendered=rendered,
+        link_control_seq=mgmt.link_control_seq,
     )
 
 
@@ -716,6 +727,7 @@ def _form_store_only(state, mgmt, now, deletions, untracked_mark, force) -> Clai
     flags = ClaimFlags(delivery.MODE_STORE_ONLY, marking_mode, False, bool(force))
     state.claim_flags = flags.as_json()
     state.claim_revision = revision
+    state.claim_link_control_seq = mgmt.link_control_seq
     _capture_claim(state, mgmt, rendered, flags.mode, [], marking_mode)
     state.save()
     return Claim(
@@ -732,6 +744,7 @@ def _form_store_only(state, mgmt, now, deletions, untracked_mark, force) -> Clai
         mode=flags.mode,
         marking_mode=flags.marking_mode,
         rendered=rendered,
+        link_control_seq=mgmt.link_control_seq,
     )
 
 
@@ -763,6 +776,7 @@ def _form_backfill(state, mgmt, now) -> Claim:
     flags = ClaimFlags(delivery.MODE_BACKFILL_ONLY, marking_mode, False, True)
     state.claim_flags = flags.as_json()
     state.claim_revision = revision
+    state.claim_link_control_seq = mgmt.link_control_seq
     _capture_claim(state, mgmt, rendered, flags.mode, [], marking_mode)
     state.save()
     return Claim(
@@ -779,6 +793,7 @@ def _form_backfill(state, mgmt, now) -> Claim:
         mode=flags.mode,
         marking_mode=flags.marking_mode,
         rendered=rendered,
+        link_control_seq=mgmt.link_control_seq,
     )
 
 
@@ -975,6 +990,7 @@ def send_claim(claim: Claim, *, deadline_at=None):
         deletions=claim.deletions,
         marking_mode=claim.marking_mode,
         push_seq=claim.push_seq,
+        link_control_seq=claim.link_control_seq,
         deadline_at=_send_cutoff(deadline_at),
     )
 
@@ -1648,7 +1664,9 @@ def _drain_admitted(device_id, scope, *, mode, force, chain, reform, _deadline_a
     try:
         answer = send_claim(claimed, deadline_at=_deadline_at)
     except Exception as exc:  # noqa: BLE001 (the operation is replayed, so the failure is data)
-        return _send_failure_outcome(claimed, exc), None
+        if not _link_not_ready(exc):
+            return _send_failure_outcome(claimed, exc), None
+        answer = _reform_after_link_change(claimed, exc)
     if answer is _ABANDONED_SEND and reform > 0:
         # A fixed revocation resolves in ONE re-form: the re-form folds the revoking entry
         # with everything else, so the authority no longer names that route. A revocation
@@ -1765,6 +1783,31 @@ def _withheld_mode(device_id, scope, mode) -> str:
         return mode
     logger.info("%s/%s is fence-withheld; draining the backfill-only claim instead", device_id, scope)
     return delivery.MODE_BACKFILL_ONLY
+
+
+def _link_not_ready(exc) -> bool:
+    """Whether the adapter refused a NEW delivery formed under another link control state (#1930)."""
+    return getattr(exc, "status_code", None) == 409 and getattr(exc, "code", None) == LINK_NOT_READY
+
+
+def _reform_after_link_change(claim: Claim, exc):
+    """Abandon a delivery the adapter proved it did not admit, so the drain re-forms it.
+
+    The adapter runs replay detection before its control check, so the refused request had no
+    effect. The contribution is kept: the re-form folds it again under the row's recorded link
+    control state. When that record differs from the adapter's value too, the row links again.
+    """
+    from . import link_runner
+    from .models import NSODeviceManagement
+
+    logger.info("push_seq %s for %s/%s met link_not_ready; re-forming it", claim.push_seq, claim.device_id, claim.scope)
+    abandon(claim)
+    detail = exc.detail if isinstance(exc.detail, dict) else {}
+    adapter_value = detail.get("control_link_seq")
+    management = NSODeviceManagement.objects.filter(device_id=claim.device_id).values("pk", "link_control_seq").first()
+    if management is not None and adapter_value != management["link_control_seq"]:
+        link_runner.request_link(management["pk"])
+    return _ABANDONED_SEND
 
 
 def _proven_no_effect(exc) -> bool:
@@ -1997,12 +2040,21 @@ def _pending(device_id, scope) -> bool:
     return _work_pending(state)
 
 
+def pending_scopes(device_id) -> list[str]:
+    """Return the delivery scopes of one device that hold unconsumed work or a claim."""
+    from .models import NSOIntentOutboxEntry, NSOIntentOutboxState
+
+    entries = NSOIntentOutboxEntry.objects.filter(device_id=device_id, consumed_by_push_seq__isnull=True)
+    claimed = NSOIntentOutboxState.objects.filter(device_id=device_id, push_seq__isnull=False)
+    return sorted(set(entries.values_list("scope", flat=True)) | set(claimed.values_list("scope", flat=True)))
+
+
 def drain_candidates(limit=None, *, lock_skipped=None) -> list[tuple[int, str]]:
     """Return the keys this pass may claim, least recently attempted first.
 
-    Re-queried, never taken from a caller's row objects: the tick's link repair writes the
-    database while leaving those objects holding ``None`` or a dead adapter id, so a reused
-    list would skip a device repaired this tick or push to an id that no longer exists.
+    Re-queried, never taken from a caller's row objects: the tick's link pass writes the
+    database while leaving those objects holding ``None`` or a replaced adapter id, so a reused
+    list would skip a device linked this tick or push to an id that no longer exists.
     *lock_skipped* maps a key to when its lock wait last timed out, which counts as an attempt.
     """
     limit = DRAIN_BATCH if limit is None else limit
@@ -2397,6 +2449,7 @@ def _clear_claim(state) -> None:
     state.claim_identity = ""
     state.claim_flags = {}
     state.claim_revision = None
+    state.claim_link_control_seq = None
     state.claim_mark = None
 
 

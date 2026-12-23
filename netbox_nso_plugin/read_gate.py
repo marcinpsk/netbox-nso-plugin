@@ -640,6 +640,7 @@ def _adopt_incarnation(m, inc: str, born) -> None:
         **_RESET_FIELDS,
         publication_sequence=F("publication_sequence") + 1,
     )
+    replaced = bool(m.adapter_incarnation)
     m.adapter_incarnation = inc
     m.adapter_incarnation_born = born
     # Source epochs are monotonic only within one adapter-store incarnation.
@@ -658,10 +659,14 @@ def _adopt_incarnation(m, inc: str, born) -> None:
             m.reset_pending_incarnation = ""
             m.reset_pending_born = None
             m.reset_conflict_born = None
+    from .link_runner import request_link
     from .sync_cache import invalidate_delivery_baselines
 
     invalidate_delivery_baselines(m.device_id)
     _save_management_mirror(m, [*_MARKER_FIELDS, "adapter_source_epoch", "reset_pending_source_epoch"])
+    if replaced:
+        # A rebuilt store can hold an identical-looking device with empty control: re-link the row.
+        request_link(m.pk)
 
 
 def _maybe_clear_reset_marker(m) -> bool:

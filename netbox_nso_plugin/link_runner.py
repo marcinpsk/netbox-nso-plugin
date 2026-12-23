@@ -1,0 +1,914 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Marcin Zieba <marcinpsk@gmail.com>
+"""The adapter link of one management row (#1930, docs/design/adapter-link-job.md section 7).
+
+A row owes link work while ``link_served < link_requested``. A database trigger bumps
+``link_requested`` on every link input change; :func:`request_link` bumps it for every other
+reason. One attempt claims the row under a DB-clock lease, sends one fenced request to the
+adapter with no lock held, and records the answer under the claim token. Retirements of the
+adapter device of a moved or deleted row, and of an orphan adapter device, run here too.
+
+This module is the only caller of ``adapter_client.link_device`` and ``unlink_device`` and the
+only writer of the link outcome fields, apart from the restore command.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import datetime
+import enum
+import logging
+import time
+import uuid
+
+from django.db import connection, transaction
+from django.db.models import F, Q
+
+logger = logging.getLogger(__name__)
+
+#: The management-row columns whose change makes link work owed (the demand trigger's list).
+LINK_INPUT_FIELDS = (
+    "device_id",
+    "nso_instance_id",
+    "nso_device_name",
+    "manage_description",
+    "manage_enabled",
+    "auto_apply",
+    "sync_before_apply",
+    "onboard_status",
+)
+#: The columns whose change also sets the source fence (``source_rekey_pending``).
+SOURCE_INPUT_FIELDS = ("device_id", "nso_instance_id", "nso_device_name")
+LINK_SEQUENCE = "nso_link_seq"
+#: One attempt's wall-clock budget: the link request timeout plus its connect and record time.
+LINK_ATTEMPT_BUDGET_SECONDS = 50
+#: Longer than one attempt, so that a live lease always outlives its own request.
+LINK_LEASE = datetime.timedelta(minutes=5)
+#: The backoff after an operator refusal (identity claimed, leftover, invalid request).
+LINK_REFUSAL_RETRY = datetime.timedelta(minutes=30)
+#: The backoff after a transient failure.
+LINK_TRANSIENT_RETRY = datetime.timedelta(minutes=1)
+MAX_LINK_RUNS_PER_RUN = 10
+MAX_RETIREMENTS_PER_RUN = 10
+#: The mass-offboard valve: at most this many orphan retirements are written per pass.
+MAX_ORPHAN_RETIREMENTS_PER_RUN = 10
+_ADDRESS_ATTEMPTS = 3
+_NEVER = datetime.datetime.min.replace(tzinfo=datetime.UTC)
+_REFUSAL_REASONS = frozenset({"identity_claimed", "identity_leftover"})
+
+_MESSAGES = {
+    "identity_claimed": "The NSO device name is linked to another NetBox device in the adapter.",
+    "identity_leftover": (
+        "An adapter device without a NetBox link holds this NSO device name. "
+        "Offboard it in the adapter, or change the NSO device name."
+    ),
+    "validation_error": "The adapter refused the link request. Check the NSO instance and the management addresses.",
+    "link_stale": "The adapter holds newer link state for this device; the link runs again.",
+    "device_busy": "The adapter device is busy with another operation; the link runs again.",
+    "retry": "The adapter link targets changed during the request; the link runs again.",
+    "active_oob_conflict": (
+        "The device runs on its out-of-band address, which the link may not replace now; "
+        "the link runs again after failback."
+    ),
+    "job_admission_exhausted": "The adapter could not admit the sync job; the link runs again.",
+    "deadline": "The adapter did not answer the link request in time; the link runs again.",
+}
+
+
+class LinkResult(enum.StrEnum):
+    """What one :func:`run_link` call did."""
+
+    LINKED = "linked"
+    REFUSED = "refused"
+    FAILED = "failed"
+    UNCERTAIN = "uncertain"
+    SUPERSEDED = "superseded"
+    NOT_OWED = "not_owed"
+    PROVISIONING = "provisioning"
+    BUSY = "busy"
+    BACKOFF = "backoff"
+    RETIRING = "retiring"
+    PAUSED = "paused"
+    ADDRESSES_CHANGED = "addresses_changed"
+    GONE = "gone"
+
+
+#: Results of an attempt that sent its request.
+SENT_RESULTS = frozenset(
+    {LinkResult.LINKED, LinkResult.REFUSED, LinkResult.FAILED, LinkResult.UNCERTAIN, LinkResult.SUPERSEDED}
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class LinkRun:
+    """The adapter outcome of one attempt and whether NetBox recorded it."""
+
+    result: LinkResult
+    recorded: bool
+    message: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
+class ClaimedLink:
+    """One claimed attempt: the only input :func:`_record` accepts. Only :func:`_claim` builds one."""
+
+    management_pk: int
+    device_id: int
+    token: str
+    target: dict
+    cutoff: float
+
+    def body(self) -> dict:
+        """Return the wire body of the link request (api-contract.md, ``PUT .../link``)."""
+        target = self.target
+        return {
+            "management_key": target["management_key"],
+            "identity": {"nso_instance": target["nso_instance"], "nso_device_name": target["nso_device_name"]},
+            "expected_device_id": target["expected_device_id"],
+            "control": {
+                "attributes": list(target["attributes"]),
+                "auto_apply": target["auto_apply"],
+                "sync_before_apply": target["sync_before_apply"],
+                "primary_ip": target["primary_ip"],
+                "oob_ip": target["oob_ip"],
+            },
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class _Answer:
+    response: dict | None = None
+    error: Exception | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class RetirementRun:
+    """The outcome of one retirement attempt. ``complete`` means the row is gone."""
+
+    complete: bool
+    outcome: str
+
+
+@dataclasses.dataclass(frozen=True)
+class LinkStatus:
+    """What the NSO tab and the tables show about one row's link."""
+
+    pending: bool
+    retiring: bool
+    error: str
+
+
+@dataclasses.dataclass
+class LinkPassResult:
+    """Counters of one periodic link pass."""
+
+    requested: int = 0
+    orphaned: int = 0
+    retired: int = 0
+    linked: int = 0
+
+
+# ── Shared helpers ───────────────────────────────────────────────────────────
+
+
+def _db_clock():
+    """Read the database clock after the locks are held: both sides of a lease agree on it."""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT clock_timestamp()")
+        return cursor.fetchone()[0]
+
+
+def allocate_link_seq() -> int:
+    """Return the next link sequence value. Values strictly increase and are never reused."""
+    with connection.cursor() as cursor:
+        cursor.execute(f"SELECT nextval('{LINK_SEQUENCE}')")  # noqa: S608 (a module constant, not input)
+        return int(cursor.fetchone()[0])
+
+
+def issued_link_seq() -> int:
+    """Return the highest link sequence value already issued, without allocating one."""
+    with connection.cursor() as cursor:
+        cursor.execute(f"SELECT last_value, is_called FROM {LINK_SEQUENCE}")  # noqa: S608 (a module constant)
+        last_value, is_called = cursor.fetchone()
+    return int(last_value) if is_called else int(last_value) - 1
+
+
+def advance_link_seq(watermark: int) -> int:
+    """Move the link sequence above *watermark* with ``nextval`` only, and return what it reached."""
+    from django.core.management.base import CommandError
+
+    from .drain import MAX_RESTORE_GAP
+    from .outbox import PUSH_SEQ_ADVANCE_BATCH
+
+    watermark = int(watermark)
+    reached = issued_link_seq()
+    if watermark - reached > MAX_RESTORE_GAP:
+        raise CommandError(
+            f"The adapter's link fence {watermark} is {watermark - reached} values ahead of the local link sequence"
+        )
+    while reached < watermark:
+        step = min(watermark - reached, PUSH_SEQ_ADVANCE_BATCH)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT max(nextval('{LINK_SEQUENCE}')) FROM generate_series(1, %s)",  # noqa: S608 (a constant)
+                [step],
+            )
+            advanced = int(cursor.fetchone()[0])
+        if advanced <= reached:
+            raise CommandError(f"The link sequence advance stalled at {advanced}, below the adapter's {watermark}")
+        reached = advanced
+    return reached
+
+
+def in_web_request() -> bool:
+    """Return whether this code runs inside a web request; link work never nests in other contexts."""
+    from netbox.context import current_request
+
+    return current_request.get() is not None
+
+
+def _identity(row) -> tuple[str, str]:
+    return (row.nso_instance.adapter_instance_id, row.nso_device_name)
+
+
+def invalidate_source_admissions(management) -> int:
+    """Fence every in-flight family body of *management* before its source changes in the adapter."""
+    from .models import NSOFamilyReadState
+    from .read_gate import _RESET_FIELDS, delete_observations
+
+    delete_observations(management)
+    return NSOFamilyReadState.objects.filter(management=management).update(
+        **_RESET_FIELDS,
+        publication_sequence=F("publication_sequence") + 1,
+    )
+
+
+def _write(management, **values) -> None:
+    """Write lifecycle fields of one management row through the mirror permit, under its row lock."""
+    from .intent_state import update_mirror_fields
+
+    update_mirror_fields(management, **values)
+
+
+def request_link(management_pk: int) -> int | None:
+    """Make link work owed for one row and return its new request number, or None when the row is gone.
+
+    The only way to ask for link work apart from the demand trigger.
+    """
+    from .models import NSODeviceManagement
+
+    with transaction.atomic():
+        # A counter-only UPDATE: it also runs inside a native writer's signal scope (a device address save).
+        updated = NSODeviceManagement.objects.filter(pk=management_pk).update(
+            link_requested=F("link_requested") + 1, link_retry_at=None
+        )
+        if not updated:
+            return None
+        return NSODeviceManagement.objects.filter(pk=management_pk).values_list("link_requested", flat=True).get()
+
+
+def link_state(management) -> LinkStatus:
+    """Project one row's link for display."""
+    from .models import NSOLinkRetirement
+
+    retiring = NSOLinkRetirement.objects.filter(management_key=management.pk).exists()
+    return LinkStatus(
+        pending=management.link_owed,
+        retiring=retiring and management.link_owed,
+        error=management.adapter_link_error,
+    )
+
+
+def current_adapter_device(management, devices_by_owner: dict) -> dict | None:
+    """Return the adapter device that serves *management* now, or None when its link diverged.
+
+    Current: exactly one adapter device is owned by the row's NetBox device, and its id, NSO
+    identity and source epoch are the ones the row recorded.
+    """
+    owned = devices_by_owner.get(management.device_id) or []
+    if len(owned) != 1:
+        return None
+    device = owned[0]
+    if device.get("netbox_device_id") != management.device_id or device.get("id") != management.adapter_device_id:
+        return None
+    if (device.get("nso_instance"), device.get("nso_device_name")) != _identity(management):
+        return None
+    if device.get("source_epoch") != management.adapter_source_epoch:
+        return None
+    return device
+
+
+# ── One attempt ──────────────────────────────────────────────────────────────
+
+
+def run_link(management_pk: int, *, deadline: float) -> LinkRun:
+    """Run one link attempt for a row before the monotonic *deadline*: retire, claim, send, record."""
+    from .deployment import DeploymentQuiesced
+
+    if not _run_management_retirements(management_pk, deadline=deadline):
+        return LinkRun(LinkResult.RETIRING, True)
+    try:
+        claimed = _claim(management_pk, deadline=deadline)
+    except DeploymentQuiesced:
+        return LinkRun(LinkResult.PAUSED, True)
+    if not isinstance(claimed, ClaimedLink):
+        return claimed
+    answer = _send(claimed)
+    run, freed = _record_or_report(claimed, answer)
+    if freed is not None:
+        _free_identity(freed, exclude_pk=management_pk)
+    if run.result is LinkResult.LINKED and run.recorded and in_web_request():
+        _kick_outbox(claimed.device_id)
+    return run
+
+
+def _claim(management_pk: int, *, deadline: float) -> ClaimedLink | LinkRun:
+    """Claim one owed row under the control footprint (L2, L4, L5, L6). No adapter call."""
+    from .management_lifecycle import _control_footprint
+    from .models import NSODeviceManagement
+
+    for _attempt in range(_ADDRESS_ATTEMPTS):
+        device_id = NSODeviceManagement.objects.filter(pk=management_pk).values_list("device_id", flat=True).first()
+        if device_id is None:
+            return LinkRun(LinkResult.GONE, True)
+        footprint = _control_footprint(device_id)
+        if footprint is None:
+            return LinkRun(LinkResult.GONE, True)
+        claimed = _claim_locked(management_pk, device_id, footprint, deadline=deadline)
+        if claimed is not _ADDRESSES_MOVED:
+            return claimed
+    return LinkRun(LinkResult.ADDRESSES_CHANGED, True)
+
+
+_ADDRESSES_MOVED = object()
+
+
+def _claim_locked(management_pk, device_id, footprint, *, deadline):
+    from .intent_state import mirror_transaction
+    from .models import NSODeviceManagement, NSOInstance, NSOLinkRetirement
+    from .onboarding import device_mgmt_addresses
+
+    with mirror_transaction(footprint):
+        row = (
+            NSODeviceManagement.objects.select_related("device__primary_ip4", "device__primary_ip6", "device__oob_ip")
+            .filter(pk=management_pk)
+            .first()
+        )
+        if row is None:
+            return LinkRun(LinkResult.GONE, True)
+        if row.device_id != device_id:
+            return _ADDRESSES_MOVED
+        if row.onboard_status:
+            return LinkRun(LinkResult.PROVISIONING, True)
+        if not row.link_owed:
+            return LinkRun(LinkResult.NOT_OWED, True)
+        now = _db_clock()
+        if row.link_claim_token and row.link_claimed_at is not None and row.link_claimed_at > now - LINK_LEASE:
+            return LinkRun(LinkResult.BUSY, True)
+        if row.link_retry_at is not None and row.link_retry_at > now:
+            return LinkRun(LinkResult.BACKOFF, True)
+        locked_addresses = {source.pk for source in footprint.source_rows if source.model_label == "ipam.ipaddress"}
+        device = row.device
+        current_addresses = {
+            address for address in (device.primary_ip4_id, device.primary_ip6_id, device.oob_ip_id) if address
+        }
+        if not current_addresses <= locked_addresses:
+            return _ADDRESSES_MOVED
+        retirements = list(NSOLinkRetirement.objects.select_for_update().filter(management_key=row.pk))
+        # The row is back on a device it was leaving: that retirement would remove the device it binds.
+        returned = [
+            retirement.pk
+            for retirement in retirements
+            if retirement.netbox_device_id == row.device_id
+            and (not retirement.claim_token or retirement.claimed_at <= now - LINK_LEASE)
+        ]
+        NSOLinkRetirement.objects.filter(pk__in=returned).delete()
+        if len(retirements) > len(returned):
+            return LinkRun(LinkResult.RETIRING, True)
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT adapter_instance_id FROM {NSOInstance._meta.db_table} WHERE id = %s FOR SHARE",
+                [row.nso_instance_id],
+            )
+            adapter_instance_id = cursor.fetchone()[0]
+        if row.source_rekey_pending:
+            invalidate_source_admissions(row)
+        primary_ip, oob_ip = device_mgmt_addresses(device)
+        target = {
+            "request": row.link_requested,
+            "seq": allocate_link_seq(),
+            "netbox_device_id": row.device_id,
+            "management_key": row.pk,
+            "nso_instance": adapter_instance_id,
+            "nso_device_name": row.nso_device_name,
+            "expected_device_id": row.adapter_device_id,
+            "attributes": sorted(row.managed_attributes),
+            "auto_apply": row.auto_apply,
+            "sync_before_apply": row.sync_before_apply,
+            "primary_ip": primary_ip,
+            "oob_ip": oob_ip,
+        }
+        token = uuid.uuid4().hex
+        _write(row, link_claim_token=token, link_claimed_at=now, link_target=target, adapter_link_attempted_at=now)
+        cutoff = min(deadline, time.monotonic() + LINK_ATTEMPT_BUDGET_SECONDS)
+        return ClaimedLink(management_pk=row.pk, device_id=row.device_id, token=token, target=target, cutoff=cutoff)
+
+
+def _send(claimed: ClaimedLink) -> _Answer:
+    """Send the claimed request with no lock held, bounded by the attempt's cutoff."""
+    from . import adapter_client
+    from .delivery import SendDeadlineExceeded, _under_deadline
+
+    target = claimed.target
+
+    def call(_body):
+        return adapter_client.link_device(target["netbox_device_id"], claimed.body(), link_seq=target["seq"])
+
+    try:
+        return _Answer(response=_under_deadline(call, claimed.cutoff)(None))
+    except (adapter_client.AdapterError, SendDeadlineExceeded) as exc:
+        return _Answer(error=exc)
+
+
+def _reason(exc) -> str:
+    detail = getattr(exc, "detail", None)
+    reason = detail.get("reason") if isinstance(detail, dict) else None
+    return reason if isinstance(reason, str) else str(getattr(exc, "code", "") or "")
+
+
+def _classify_error(exc) -> tuple[LinkResult, str, datetime.timedelta]:
+    """Map one failed link request to its result, its banner text and its backoff."""
+    from .adapter_client import AdapterError, public_error_message
+
+    if not isinstance(exc, AdapterError):
+        return LinkResult.UNCERTAIN, _MESSAGES["deadline"], LINK_TRANSIENT_RETRY
+    reason = _reason(exc)
+    if exc.status_code == 409 and reason in _REFUSAL_REASONS:
+        return LinkResult.REFUSED, _MESSAGES[reason], LINK_REFUSAL_RETRY
+    if exc.status_code == 422:
+        return LinkResult.REFUSED, _MESSAGES["validation_error"], LINK_REFUSAL_RETRY
+    if exc.status_code in (409, 503) and reason in _MESSAGES:
+        return LinkResult.FAILED, _MESSAGES[reason], LINK_TRANSIENT_RETRY
+    if exc.status_code == 503 and exc.code == "job_admission_exhausted":
+        return LinkResult.FAILED, _MESSAGES["job_admission_exhausted"], LINK_TRANSIENT_RETRY
+    if exc.code == "request_limit" or (type(exc.status_code) is int and 400 <= exc.status_code < 500):
+        return LinkResult.FAILED, public_error_message(exc), LINK_TRANSIENT_RETRY
+    return LinkResult.UNCERTAIN, public_error_message(exc), LINK_TRANSIENT_RETRY
+
+
+def _record_or_report(claimed: ClaimedLink, answer: _Answer) -> tuple[LinkRun, tuple | None]:
+    """Record the answer; a record that cannot commit leaves the claim to expire and the work owed."""
+    from django.db import DatabaseError
+
+    try:
+        return _record(claimed, answer)
+    except DatabaseError:
+        logger.exception("Could not record the adapter link answer for management row %s", claimed.management_pk)
+        result = LinkResult.LINKED if answer.error is None else _classify_error(answer.error)[0]
+        return LinkRun(result, False), None
+
+
+def _record(claimed: ClaimedLink, answer: _Answer) -> tuple[LinkRun, tuple | None]:
+    """Record one answer under the claim token (L4 then L5). Return the run and an identity the answer freed."""
+    from .apply_state import lock_device_intent_transaction, lock_order_scope
+    from .models import NSODeviceManagement
+    from .sync_cache import invalidate_delivery_baselines
+
+    target = claimed.target
+    with transaction.atomic(), lock_order_scope():
+        lock_device_intent_transaction(claimed.device_id)
+        row = (
+            NSODeviceManagement.objects.select_for_update(of=("self",))
+            .select_related("nso_instance", "device__primary_ip4", "device__primary_ip6", "device__oob_ip")
+            .filter(pk=claimed.management_pk)
+            .first()
+        )
+        if row is None:
+            return LinkRun(_sent_result(answer), False), None
+        if row.link_claim_token != claimed.token:
+            logger.info("Discarded a link answer for management row %s: its claim was taken over", row.pk)
+            return LinkRun(_sent_result(answer), False), None
+        released = {"link_claim_token": "", "link_claimed_at": None}
+        binding = (row.device_id, row.nso_instance.adapter_instance_id, row.nso_device_name)
+        if binding != (target["netbox_device_id"], target["nso_instance"], target["nso_device_name"]):
+            _write(row, **released)
+            return LinkRun(LinkResult.SUPERSEDED, True), None
+        now = _db_clock()
+        if answer.error is not None:
+            result, message, backoff = _classify_error(answer.error)
+            logger.warning("Adapter link for management row %s: %s (%s)", row.pk, result, _reason(answer.error))
+            _write(row, **released, adapter_link_error=message, link_retry_at=now + backoff)
+            return LinkRun(result, True, message), None
+        response = answer.response
+        values = {
+            **released,
+            "adapter_device_id": response["device_id"],
+            "adapter_source_epoch": response["source_epoch"],
+            "source_epoch_aware": True,
+            "source_rekey_pending": False,
+            "link_control_seq": response["control_link_seq"],
+            "link_served": max(row.link_served, target["request"]),
+            "link_retry_at": None,
+            "adapter_link_error": "",
+            "link_bound": {"nso_instance": target["nso_instance"], "nso_device_name": target["nso_device_name"]},
+        }
+        if (row.adapter_device_id, row.adapter_source_epoch) != (response["device_id"], response["source_epoch"]):
+            invalidate_delivery_baselines(row.device_id)
+            blanked = invalidate_source_admissions(row)
+            values["reset_pending_source_epoch"] = response["source_epoch"] if blanked else None
+        from .onboarding import device_mgmt_addresses
+
+        if list(device_mgmt_addresses(row.device)) != [target["primary_ip"], target["oob_ip"]]:
+            values["link_requested"] = F("link_requested") + 1
+        bound = row.link_bound or {}
+        _write(row, **values)
+        freed = None
+        if response["identity_changed"] and bound and bound != values["link_bound"]:
+            freed = (bound.get("nso_instance"), bound.get("nso_device_name"))
+        return LinkRun(LinkResult.LINKED, True), freed
+
+
+def _sent_result(answer: _Answer) -> LinkResult:
+    return LinkResult.LINKED if answer.error is None else _classify_error(answer.error)[0]
+
+
+def _free_identity(identity: tuple, *, exclude_pk: int | None = None) -> None:
+    """Let rows that wait for a freed NSO identity retry on the next pass."""
+    from .models import NSODeviceManagement
+
+    instance_id, device_name = identity
+    if not instance_id or not device_name:
+        return
+    rows = NSODeviceManagement.objects.filter(
+        nso_instance__adapter_instance_id=instance_id, nso_device_name=device_name, link_retry_at__isnull=False
+    )
+    if exclude_pk is not None:
+        rows = rows.exclude(pk=exclude_pk)
+    for row in rows:
+        _write(row, link_retry_at=None)
+
+
+def _kick_outbox(device_id: int) -> None:
+    """Drain the device's parked intent now that its link is served (web requests only)."""
+    from . import drain
+
+    for scope in drain.pending_scopes(device_id):
+        try:
+            drain.drain_key(device_id, scope)
+        except Exception as exc:  # noqa: BLE001 (the periodic drain retries every parked key)
+            logger.warning("Intent outbox drain after the link failed for %s/%s: %s", device_id, scope, exc)
+
+
+# ── The fast path ────────────────────────────────────────────────────────────
+
+
+def schedule_fast_path(management_pk: int) -> None:
+    """Run the row's link after this web request's transaction commits. Other contexts leave it to the pass."""
+    if in_web_request():
+        transaction.on_commit(lambda: _fast_path(management_pk))
+
+
+def _fast_path(management_pk: int) -> None:
+    """Run the link once, and once more when it is still owed. Never raise into the code that saved the row."""
+    from .models import LINK_OWED, NSODeviceManagement
+
+    try:
+        for _attempt in range(2):
+            if not NSODeviceManagement.objects.filter(LINK_OWED, pk=management_pk).exists():
+                return
+            run = run_link(management_pk, deadline=time.monotonic() + LINK_ATTEMPT_BUDGET_SECONDS)
+            if run.result is not LinkResult.LINKED:
+                return
+    except Exception:  # noqa: BLE001 (an on_commit callback must not raise; the periodic pass runs the work)
+        logger.exception("The adapter link fast path failed for management row %s", management_pk)
+
+
+# ── Retirements ──────────────────────────────────────────────────────────────
+
+
+def _run_management_retirements(management_pk: int, *, deadline: float) -> bool:
+    """Run the row's pending retirements of other devices in sequence order. Return False while one remains."""
+    from .models import NSODeviceManagement, NSOLinkRetirement
+
+    device_id = NSODeviceManagement.objects.filter(pk=management_pk).values_list("device_id", flat=True).first()
+    pending = (
+        NSOLinkRetirement.objects.filter(management_key=management_pk)
+        .exclude(netbox_device_id=device_id)
+        .order_by("link_seq")
+        .values_list("pk", flat=True)
+    )
+    return all(run_retirement(retirement_id, deadline=deadline).complete for retirement_id in list(pending))
+
+
+def run_retirement(retirement_id: int, *, deadline: float) -> RetirementRun:
+    """Claim, send and record one retirement. Its sequence and operation id are fixed at write time."""
+    from . import adapter_client
+    from .delivery import SendDeadlineExceeded, _under_deadline
+    from .deployment import DeploymentQuiesced, lock_mutation
+    from .models import NSODeviceManagement, NSOLinkRetirement
+
+    try:
+        with transaction.atomic():
+            lock_mutation()
+            retirement = NSOLinkRetirement.objects.select_for_update().filter(pk=retirement_id).first()
+            if retirement is None:
+                return RetirementRun(True, "gone")
+            if (
+                retirement.management_key is not None
+                and NSODeviceManagement.objects.filter(
+                    pk=retirement.management_key, device_id=retirement.netbox_device_id
+                ).exists()
+            ):
+                # The row is back on this device; its next claim drops the retirement (NB4).
+                return RetirementRun(False, "returned")
+            now = _db_clock()
+            if (
+                retirement.claim_token
+                and retirement.claimed_at is not None
+                and retirement.claimed_at > now - LINK_LEASE
+            ):
+                return RetirementRun(False, "busy")
+            if retirement.retry_at is not None and retirement.retry_at > now:
+                return RetirementRun(False, "backoff")
+            token = uuid.uuid4().hex
+            NSOLinkRetirement.objects.filter(pk=retirement_id).update(
+                claim_token=token, claimed_at=now, attempted_at=now
+            )
+    except DeploymentQuiesced:
+        return RetirementRun(False, "paused")
+    body = {
+        "retirement_id": retirement.pk,
+        "management_key": retirement.management_key,
+        "expected_keys": retirement.expected_keys,
+    }
+
+    def call(_body):
+        return adapter_client.unlink_device(retirement.netbox_device_id, body, link_seq=retirement.link_seq)
+
+    cutoff = min(deadline, time.monotonic() + LINK_ATTEMPT_BUDGET_SECONDS)
+    try:
+        answer = _Answer(response=_under_deadline(call, cutoff)(None))
+    except (adapter_client.AdapterError, SendDeadlineExceeded) as exc:
+        answer = _Answer(error=exc)
+    from django.db import DatabaseError
+
+    try:
+        run = _record_retirement(retirement, token, answer)
+    except DatabaseError:
+        # The claim expires and the retirement runs again; an equal sequence replays its answer.
+        logger.exception("Could not record retirement %s", retirement.pk)
+        return RetirementRun(False, "not_recorded")
+    if run.outcome == "retired" and retirement.nso_instance and retirement.nso_device_name:
+        _free_identity((retirement.nso_instance, retirement.nso_device_name))
+    return run
+
+
+def _record_retirement(retirement, token: str, answer: _Answer) -> RetirementRun:
+    from .models import NSOLinkRetirement
+
+    with transaction.atomic():
+        current = NSOLinkRetirement.objects.select_for_update().filter(pk=retirement.pk).first()
+        if current is None or current.claim_token != token:
+            return RetirementRun(current is None, "discarded")
+        if answer.error is None:
+            outcome = answer.response["outcome"]
+            if outcome == "retired":
+                _journal_retirement(current, answer.response.get("device_id"))
+            current.delete()
+            logger.info("Retirement %s of NetBox device %s: %s", current.pk, current.netbox_device_id, outcome)
+            return RetirementRun(True, outcome)
+        if getattr(answer.error, "status_code", None) == 409 and _reason(answer.error) == "link_stale":
+            # A newer operation owns the NetBox device: the retirement is complete.
+            current.delete()
+            return RetirementRun(True, "link_stale")
+        _result, message, backoff = _classify_error(answer.error)
+        NSOLinkRetirement.objects.filter(pk=current.pk).update(
+            claim_token="", claimed_at=None, retry_at=_db_clock() + backoff, last_error=message
+        )
+        logger.warning("Retirement %s of NetBox device %s failed: %s", current.pk, current.netbox_device_id, message)
+        return RetirementRun(False, "failed")
+
+
+def _journal_retirement(retirement, adapter_device_id) -> None:
+    """Record an offboard on the NetBox device's journal, in the transaction that records the decision."""
+    from dcim.models import Device
+    from extras.models import JournalEntry
+
+    device = Device.objects.filter(pk=retirement.netbox_device_id).first()
+    if device is None:
+        return
+    reason = (
+        "no NSO management record owns it"
+        if retirement.management_key is None
+        else f"its NSO management record {retirement.management_key} moved to another device or was deleted"
+    )
+    JournalEntry.objects.create(
+        assigned_object=device,
+        kind="warning",
+        created_by=None,
+        comments=(
+            f"The NSO adapter offboarded its device {adapter_device_id} (NSO name "
+            f"{retirement.nso_device_name or 'unknown'}) for this NetBox device, because {reason}. "
+            "Its adapter-side mirror and intent were removed. Manage the device in NSO again to onboard it."
+        ),
+    )
+
+
+def _write_orphan_retirements(devices_by_owner: dict) -> int:
+    """Write a retirement for each adapter device that no management row owns, within the valve."""
+    from .apply_state import lock_device_intent_transaction, lock_order_scope
+    from .models import NSODeviceManagement, NSOInstance, NSOLinkRetirement, NSOProvisionTombstone
+
+    managed_instances = set(
+        NSOInstance.objects.filter(managed_devices__isnull=False).values_list("adapter_instance_id", flat=True)
+    )
+    populated = {device.get("nso_instance") for devices in devices_by_owner.values() for device in devices} - {None}
+    unguarded = sorted(instance for instance in populated if instance not in managed_instances)
+    if unguarded:
+        logger.warning(
+            "Link pass skipped the orphan pass: the adapter lists devices of NSO instances %s, "
+            "but no management row uses them",
+            unguarded,
+        )
+        return 0
+    managed = set(NSODeviceManagement.objects.values_list("device_id", flat=True))
+    retiring = set(NSOLinkRetirement.objects.values_list("netbox_device_id", flat=True))
+    provisioning = set(NSOProvisionTombstone.objects.filter(state="open").values_list("netbox_device_id", flat=True))
+    candidates = sorted(owner for owner in devices_by_owner if owner not in managed | retiring | provisioning)
+    if len(candidates) > MAX_ORPHAN_RETIREMENTS_PER_RUN:
+        logger.warning(
+            "Link pass found %d orphan adapter devices; it retires %d per pass",
+            len(candidates),
+            MAX_ORPHAN_RETIREMENTS_PER_RUN,
+        )
+    written = 0
+    for owner in candidates[:MAX_ORPHAN_RETIREMENTS_PER_RUN]:
+        devices = devices_by_owner[owner]
+        if len(devices) != 1:
+            logger.warning(
+                "Link pass skipped NetBox device %s: the adapter lists %d devices for it", owner, len(devices)
+            )
+            continue
+        device = devices[0]
+        with transaction.atomic(), lock_order_scope():
+            lock_device_intent_transaction(owner)
+            if (
+                NSODeviceManagement.objects.filter(device_id=owner).exists()
+                or NSOLinkRetirement.objects.filter(netbox_device_id=owner).exists()
+                or NSOProvisionTombstone.objects.filter(state="open", netbox_device_id=owner).exists()
+            ):
+                continue
+            NSOLinkRetirement.objects.create(
+                management_key=None,
+                netbox_device_id=owner,
+                expected_keys=[device.get("link_key")],
+                link_seq=allocate_link_seq(),
+                nso_instance=device.get("nso_instance") or "",
+                nso_device_name=device.get("nso_device_name") or "",
+            )
+            written += 1
+            logger.warning("Link pass retires orphan adapter device %s of NetBox device %s", device.get("id"), owner)
+    return written
+
+
+# ── Restore ──────────────────────────────────────────────────────────────────
+
+
+def fence_restored_links() -> int:
+    """Make every row owe a link, and fence every mapped row, before a restore opens the gate.
+
+    A restored row can carry a served link and a clear source fence for an older binding, so a
+    read before its next link could adopt a newer source's body. Retirement leases clear too.
+    """
+    from .models import NSODeviceManagement, NSOLinkRetirement
+
+    with transaction.atomic():
+        NSOLinkRetirement.objects.update(claim_token="", claimed_at=None, retry_at=None)
+        rows = list(NSODeviceManagement.objects.select_for_update().order_by("pk"))
+        for row in rows:
+            values = {
+                "link_claim_token": "",
+                "link_claimed_at": None,
+                "link_retry_at": None,
+                "link_requested": F("link_requested") + 1,
+            }
+            if row.adapter_device_id is not None:
+                values["source_rekey_pending"] = True
+                invalidate_source_admissions(row)
+            _write(row, **values)
+    return len(rows)
+
+
+# ── The periodic pass ────────────────────────────────────────────────────────
+
+
+def index_by_owner(devices) -> dict:
+    """Index one adapter inventory by the NetBox device that owns each device."""
+    by_owner: dict = {}
+    for device in devices:
+        owner = device.get("netbox_device_id")
+        if type(owner) is int:
+            by_owner.setdefault(owner, []).append(device)
+    return by_owner
+
+
+def drain_link_requests(devices_by_owner: dict | None, *, deadline: float, rotation: dict) -> LinkPassResult:
+    """Run one periodic link pass inside the job's *deadline*.
+
+    With an inventory: request a link for every served row whose adapter device diverged, and
+    retire orphan adapter devices within the valve. Then run due retirements and owed links,
+    least recently attempted first, capped per run.
+    """
+    from .jobs import skipped_on_lock_timeout
+
+    result = LinkPassResult()
+    if devices_by_owner is not None:
+        result.requested = _request_divergent(devices_by_owner)
+        with skipped_on_lock_timeout("Link pass skipped its orphan pass"):
+            result.orphaned = _write_orphan_retirements(devices_by_owner)
+    result.retired = _run_due_retirements(deadline)
+    result.linked = _run_owed_links(deadline, rotation)
+    return result
+
+
+def _request_divergent(devices_by_owner: dict) -> int:
+    from .jobs import skipped_on_lock_timeout
+    from .models import NSODeviceManagement
+
+    requested = 0
+    rows = NSODeviceManagement.objects.select_related("nso_instance").filter(onboard_status="", link_claim_token="")
+    for row in rows.filter(link_served=F("link_requested")):
+        if current_adapter_device(row, devices_by_owner) is not None:
+            continue
+        with skipped_on_lock_timeout(f"Link pass skipped management row {row.pk}"):
+            if request_link(row.pk) is not None:
+                requested += 1
+    return requested
+
+
+def _run_due_retirements(deadline: float) -> int:
+    from .jobs import skipped_on_lock_timeout
+    from .models import NSOLinkRetirement
+
+    now = _db_clock()
+    stale_lease = now - LINK_LEASE
+    pending = list(NSOLinkRetirement.objects.order_by("link_seq"))
+    seen_rows = set()
+    completed = 0
+    attempted = 0
+    for retirement in pending:
+        if retirement.management_key is not None:
+            if retirement.management_key in seen_rows:
+                continue
+            seen_rows.add(retirement.management_key)
+        live = retirement.claim_token and retirement.claimed_at is not None and retirement.claimed_at > stale_lease
+        if live or (retirement.retry_at is not None and retirement.retry_at > now):
+            continue
+        if attempted >= MAX_RETIREMENTS_PER_RUN or time.monotonic() >= deadline:
+            break
+        attempted += 1
+        with skipped_on_lock_timeout(f"Link pass skipped retirement {retirement.pk}"):
+            completed += int(run_retirement(retirement.pk, deadline=deadline).complete)
+    return completed
+
+
+def _run_owed_links(deadline: float, rotation: dict) -> int:
+    from django.db import OperationalError
+
+    from .jobs import _RunTimedOut, lock_wait_timed_out
+    from .models import LINK_OWED, NSODeviceManagement
+
+    now = _db_clock()
+    eligible = (
+        NSODeviceManagement.objects.filter(LINK_OWED)
+        .filter(Q(link_retry_at__isnull=True) | Q(link_retry_at__lte=now))
+        .filter(Q(link_claim_token="") | Q(link_claimed_at__lte=now - LINK_LEASE))
+        .values_list("pk", "adapter_link_attempted_at")
+    )
+    skipped = {int(pk): datetime.datetime.fromisoformat(at) for pk, at in rotation.get("lock_skipped", {}).items()}
+    ordered = sorted(eligible, key=lambda item: (max(item[1] or _NEVER, skipped.get(item[0], _NEVER)), item[0]))
+
+    def skip(pk):
+        skipped[pk] = now
+        rotation["lock_skipped"] = {str(key): at.isoformat() for key, at in skipped.items()}
+
+    linked = 0
+    for index, (pk, _attempted_at) in enumerate(ordered):
+        if index >= MAX_LINK_RUNS_PER_RUN or time.monotonic() >= deadline:
+            logger.info("Link pass deferred %d owed rows to the next run", len(ordered) - index)
+            break
+        try:
+            run = run_link(pk, deadline=deadline)
+        except _RunTimedOut:
+            skip(pk)
+            raise
+        except OperationalError as exc:
+            if not lock_wait_timed_out(exc):
+                raise
+            skip(pk)
+            logger.warning("Link pass skipped management row %s: its lock wait timed out", pk)
+            continue
+        linked += int(run.result is LinkResult.LINKED and run.recorded)
+    owed = {pk for pk, _attempted_at in ordered}
+    rotation["lock_skipped"] = {str(key): at.isoformat() for key, at in skipped.items() if key in owed}
+    return linked

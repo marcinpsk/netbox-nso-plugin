@@ -215,18 +215,39 @@ def test_live_adapter_read_and_auth_contract():
 
 @contextmanager
 def _devices(client, count):
-    """Onboard *count* throwaway adapter devices and offboard them afterwards."""
+    """Link *count* throwaway adapter devices and retire them afterwards (#1930 link API)."""
     tag = uuid4().hex[:8]
     base = int(uuid4().int % 1_000_000) + 1_000_000
+    # Fences outlive their devices, so every run takes sequences above every earlier run's.
+    seq = time.time_ns()
     made = []
     try:
         for index in range(count):
-            made.append(client.onboard_device("contract", f"contract-{tag}-{index}", base + index))
-        yield [row["id"] for row in made]
+            netbox_device_id = base + index
+            body = {
+                "management_key": netbox_device_id,
+                "identity": {"nso_instance": "contract", "nso_device_name": f"contract-{tag}-{index}"},
+                "expected_device_id": None,
+                "control": {
+                    "attributes": [],
+                    "auto_apply": False,
+                    "sync_before_apply": True,
+                    "primary_ip": None,
+                    "oob_ip": None,
+                },
+            }
+            linked = client.link_device(netbox_device_id, body, link_seq=seq + index)
+            made.append((netbox_device_id, linked))
+        yield [linked["device_id"] for _netbox_device_id, linked in made]
     finally:
-        for row in made:
+        for index, (netbox_device_id, _linked) in enumerate(made):
+            retirement = {
+                "retirement_id": netbox_device_id,
+                "management_key": netbox_device_id,
+                "expected_keys": [{"kind": "management", "management_key": netbox_device_id}],
+            }
             with suppress(client.AdapterError):
-                client.delete_device(row["id"])
+                client.unlink_device(netbox_device_id, retirement, link_seq=seq + count + index)
 
 
 def _settle(client, device_id, *, previously=0):

@@ -3,7 +3,7 @@
 """#1503 Appendix O (O1), the drain pass: the tick's third call, and what it may see.
 
 O1.23 pins the pass itself: it is the tick's third call, it re-queries its own candidates
-after the link repair, it is bounded and candidate-filtered, and one key's failure isolates.
+after the link pass, it is bounded and candidate-filtered, and one key's failure isolates.
 O1.24 pins commit visibility with a real second connection: an entry allocated first and
 committed last is simply unconsumed, which is Appendix S's r3-B1 re-derived on this side.
 O1.33 pins fairness: the attempt stamp goes on before anything can refuse, so a replayably
@@ -21,12 +21,12 @@ from django.test import TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
+from ._link_case import mark_link_served
 from ._outbox_case import (
     ReceiptAdapter,
     enqueue,
     entries,
     make_managed,
-    mirror_update,
     own_route,
     own_vlan,
     state_of,
@@ -167,13 +167,13 @@ class TestTheTickDrainsTheTail(_DrainCase):
         with (
             patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], {}, {})),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", side_effect=record("refresh", (0, 0))),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", side_effect=record("repair", (0, 0))),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests", side_effect=record("link", None)),
             patch("netbox_nso_plugin.drain.drain_intent_outbox", side_effect=record("drain", (0, 0))),
             patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", side_effect=record("settle", (0, 0))),
         ):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
-        assert order == ["refresh", "repair", "drain", "settle"]
+        assert order == ["refresh", "link", "drain", "settle"]
 
     def test_an_adapter_outage_still_runs_database_compaction(self):
         from netbox_nso_plugin import jobs
@@ -181,7 +181,7 @@ class TestTheTickDrainsTheTail(_DrainCase):
         with (
             patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], None, {})),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", return_value=(0, 0)),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests"),
             patch("netbox_nso_plugin.drain.compact_intent_outbox") as compact,
             patch("netbox_nso_plugin.drain.drain_intent_outbox") as drain_all,
         ):
@@ -199,7 +199,7 @@ class TestTheTickDrainsTheTail(_DrainCase):
         with (
             patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], None, {})),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", return_value=(0, 0)),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests"),
             patch("netbox_nso_plugin.drain.compact_intent_outbox"),
             patch.object(jobs, "time") as clock,
             patch.object(jobs.logger, "info") as log,
@@ -306,7 +306,7 @@ class TestTheTickDrainsTheTail(_DrainCase):
                 session,
                 patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], {}, {})),
                 patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-                patch("netbox_nso_plugin.sync_cache.reconcile_device_links", return_value=(0, 0)),
+                patch("netbox_nso_plugin.link_runner.drain_link_requests"),
                 patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)),
                 patch.object(drain, "send_claim", side_effect=send_after_exclusive_queues),
             ):
@@ -374,7 +374,7 @@ class TestTheTickDrainsTheTail(_DrainCase):
             with (
                 patch("netbox_nso_plugin.sync_cache._snapshot", side_effect=snapshot),
                 patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-                patch("netbox_nso_plugin.sync_cache.reconcile_device_links", return_value=(0, 0)),
+                patch("netbox_nso_plugin.link_runner.drain_link_requests"),
                 patch("netbox_nso_plugin.drain.drain_intent_outbox", return_value=(0, 0)),
                 patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)),
             ):
@@ -428,7 +428,7 @@ class TestTheTickDrainsTheTail(_DrainCase):
             with (
                 patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], None, {})),
                 patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-                patch("netbox_nso_plugin.sync_cache.reconcile_device_links", return_value=(0, 0)),
+                patch("netbox_nso_plugin.link_runner.drain_link_requests"),
             ):
                 with self.assertLogs("netbox_nso_plugin.jobs", level="INFO") as logged:
                     system_job(jobs.RefreshDeviceSyncCacheJob).run()
@@ -440,7 +440,7 @@ class TestTheTickDrainsTheTail(_DrainCase):
         with (
             patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], None, {})),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", return_value=(0, 0)),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests"),
         ):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
         assert [row.pk for row in entries(device, "vlan", unconsumed=True)] == [before[-1]]
@@ -471,27 +471,20 @@ class TestTheTickDrainsTheTail(_DrainCase):
         assert (drained, failed) == (len(keys) - 1, 0)
         assert [len(entries(device, "vlan", unconsumed=True)) for device, _mgmt in keys] == [0] * len(keys)
 
-    def test_the_pass_reads_the_adapter_id_the_repair_wrote_not_the_stale_object(self):
-        """O-P22: the repair writes the database and leaves the caller's row stale in two of
-        its three branches, so a pass trusting those rows would skip one device and push to a
-        dead id for the other."""
+    def test_the_pass_reads_the_adapter_id_the_link_pass_wrote_not_the_stale_object(self):
+        """O-P22: the link pass writes the database and leaves the job's rows stale, so a pass
+        trusting those rows would push to the dead ids."""
         from netbox_nso_plugin import jobs
-        from netbox_nso_plugin.models import NSODeviceManagement
 
         reused, reused_mgmt = self.managed("reuse", 7610, index=1, vid=910)
         missing, missing_mgmt = self.managed("miss", 7611, index=2, vid=911)
         self.edit(reused_mgmt)
         self.edit(missing_mgmt)
 
-        def repair(rows, snapshot=None, deadline=None, rotation=None):
-            """The two branches that leave the caller holding something untrue."""
-            mirror_update(NSODeviceManagement.objects.get(pk=reused_mgmt.pk), adapter_device_id=7710)
-            mirror_update(NSODeviceManagement.objects.get(pk=missing_mgmt.pk), adapter_device_id=7711)
-            for row in rows:
-                if row.pk == reused_mgmt.pk:
-                    row.adapter_device_id = None  # _REUSED drops the pointer on the object
-                # _MISSING leaves the dead id standing on the object
-            return 2, 2
+        def link_pass(devices_by_owner, *, deadline, rotation):
+            """Rebind both rows to new adapter devices, as a recorded link does."""
+            mark_link_served(reused_mgmt, adapter_device_id=7710, source_epoch=None)
+            mark_link_served(missing_mgmt, adapter_device_id=7711, source_epoch=None)
 
         config, session = self.adapter.patches()
         with (
@@ -499,7 +492,7 @@ class TestTheTickDrainsTheTail(_DrainCase):
             session,
             patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], {}, {})),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", side_effect=repair),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests", side_effect=link_pass),
             patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)),
         ):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()

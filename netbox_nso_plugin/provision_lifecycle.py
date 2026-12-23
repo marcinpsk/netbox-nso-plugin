@@ -288,15 +288,16 @@ def _complete_terminal_attempt(tombstone, inventory_cache) -> bool:
 
     provision_attempt_id = tombstone.provision_attempt_id
     with transaction.atomic():
+        # L4 first, before the tombstone row, as attempt creation and submit take it (#1930 rule A).
+        # netbox_device_id never changes, so the unlocked read names the right lock.
+        lock_device_intent_transaction(tombstone.netbox_device_id)
         # The tombstone row IS the offboard fence: onboarding._lock_provision_identity takes it
-        # first, so a re-onboard cannot cross an offboard that is still in flight.
+        # too, so a re-onboard cannot cross an offboard that is still in flight.
         tombstone = NSOProvisionTombstone.objects.select_for_update().get(
             provision_attempt_id=provision_attempt_id,
         )
         if tombstone.state != "terminal":
             return False
-        # The completion saves this device's management row, so its intent lock comes first (L4 before L5).
-        lock_device_intent_transaction(tombstone.netbox_device_id)
         # of=("self",): the joined NSOInstance row is shared by every device on the instance.
         relevant_management = (
             NSODeviceManagement.objects.select_for_update(of=("self",))
@@ -472,7 +473,9 @@ def _apply_terminal_evidence(management, tombstone) -> None:
         return
 
     management.onboard_status = "provision_failed"
-    management.onboard_error = "Provisioning failed. See the server log."
+    management.onboard_error = (
+        "Provisioning failed. Delete this NSO management record and provision the device again. See the server log."
+    )
     error = evidence.get("error")
     code = error.get("code") if isinstance(error, dict) else None
     logger.warning(

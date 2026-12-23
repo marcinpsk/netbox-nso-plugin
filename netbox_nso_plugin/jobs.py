@@ -28,7 +28,7 @@ RENDERER_AUDIT_MINUTES = 5
 #: The RQ timeout every plugin system job enqueues with, so none depends on RQ_DEFAULT_TIMEOUT.
 SYSTEM_JOB_TIMEOUT_SECONDS = 600
 #: When a run stops starting work. The rest of the timeout is for the work still in flight then:
-#: one settlement poll or link repair makes a few adapter calls of up to the 30 s read timeout.
+#: one settlement poll makes a few adapter calls of up to the 30 s read timeout, one link request up to 40 s.
 SYSTEM_JOB_BUDGET_SECONDS = SYSTEM_JOB_TIMEOUT_SECONDS - 360
 #: When a run stops starting adapter requests. The last 60 s cover the request then in flight
 #: (one 30 s read window at most, except a response that keeps sending bytes), the database
@@ -49,8 +49,8 @@ SETTLEMENT_SWEEP_SHARE = 0.25
 OUTBOX_DRAIN_SHARE = 0.25
 #: The part of the drain's share kept for its sends, after the compaction.
 OUTBOX_SEND_SHARE = 0.5
-#: The part of the sync-cache budget kept for the link repair, before the drain's share.
-LINK_REPAIR_SHARE = 0.25
+#: The part of the sync-cache budget kept for the link pass, before the drain's share.
+LINK_PASS_SHARE = 0.25
 
 
 def run_deadline() -> float:
@@ -304,23 +304,23 @@ class RefreshDeviceSyncCacheJob(_PluginSystemJob):
        that wrote it — so a device nobody had opened showed a blank status, and one last
        opened days ago showed a stale 'succeeded', while the adapter had been syncing both
        all along.
-    2. **the adapter-mapping repair.** A row whose mapping is broken cannot be mirrored at
-       all, and its adapter device id is half the settlement cursor's epoch.
+    2. **the link pass** (#1930). It requests a link for every served row whose adapter device
+       diverged, retires orphan adapter devices within its valve, and runs due retirements and
+       owed links. A row without a served link cannot be mirrored, and intent waits for it.
     3. **the intent-outbox drain.** #1503 Appendix O's pass, and the clock that carries a
-       scheduled push whose commit callback was lost. It runs after the repair because it
-       needs a repaired adapter id, and it re-queries its own candidates rather than reading
-       the rows this job materialized, which the repair leaves stale in two of its branches.
+       scheduled push whose commit callback was lost. It runs after the link pass because it
+       needs a served link, and it re-queries its own candidates.
     4. **the static-route settlement sweep.** The retry clock for #1502's consumer, and the
        reason it is here rather than on a schedule of its own: this job runs
        plugin-to-adapter, so it survives the failure the callback channel cannot — an
        invalid adapter-to-NetBox token answers 401 on every notification while reads stay
-       healthy. It must stay LAST, after the repair whose epoch it depends on.
+       healthy. It must stay LAST, after the link pass whose epoch it depends on.
 
     Renaming the class would change the system-job identity NetBox has registered, so the
     docstring carries the truth instead.
 
     Each pass but the last stops early, so that the later passes keep their shares of the run's
-    budget: :data:`LINK_REPAIR_SHARE` for the repair, :data:`OUTBOX_DRAIN_SHARE` for the drain and
+    budget: :data:`LINK_PASS_SHARE` for the link pass, :data:`OUTBOX_DRAIN_SHARE` for the drain and
     :data:`SETTLEMENT_SWEEP_SHARE` for the sweep. Their lock waits also end at their own deadlines.
     The drain's compaction stops early too, so that its sends keep :data:`OUTBOX_SEND_SHARE` of its share.
     The sweep stops at the run's deadline.
@@ -333,7 +333,7 @@ class RefreshDeviceSyncCacheJob(_PluginSystemJob):
         """Run a scheduled tick, or return normally while a deployment pauses it."""
         rotations = [
             self.rotation(key)
-            for key in ("refresh_rotation", "repair_rotation", "outbox_rotation", "settlement_rotation")
+            for key in ("refresh_rotation", "link_rotation", "outbox_rotation", "settlement_rotation")
         ]
         try:
             return RefreshDeviceSyncCacheJob._run(run_deadline(), *rotations)
@@ -343,13 +343,14 @@ class RefreshDeviceSyncCacheJob(_PluginSystemJob):
 
     @staticmethod
     @_deployment_guarded("device maintenance tick")
-    def _run(deadline, refresh_rotation, repair_rotation, outbox_rotation, rotation):
-        """Refresh the last-sync mirror, repair mappings, drain the outbox, sweep settlements."""
+    def _run(deadline, refresh_rotation, link_rotation, outbox_rotation, rotation):
+        """Refresh the last-sync mirror, run the link pass, drain the outbox, sweep settlements."""
         from .adapter_client import AdapterError, requests_until
         from .drain import compact_intent_outbox, drain_intent_outbox
+        from .link_runner import drain_link_requests
         from .models import NSODeviceManagement
         from .settlement import sweep_static_route_settlements
-        from .sync_cache import _snapshot, reconcile_device_links, refresh_sync_caches
+        from .sync_cache import _snapshot, refresh_sync_caches
 
         rows = list(NSODeviceManagement.objects.select_related("nso_instance"))
         snapshot_started = time.monotonic()
@@ -372,34 +373,30 @@ class RefreshDeviceSyncCacheJob(_PluginSystemJob):
         before_sweep = deadline - budget * SETTLEMENT_SWEEP_SHARE
         before_sends = before_sweep - budget * OUTBOX_DRAIN_SHARE * OUTBOX_SEND_SHARE
         before_drain = before_sweep - budget * OUTBOX_DRAIN_SHARE
-        before_repair = before_drain - budget * LINK_REPAIR_SHARE
-        with lock_waits_until(before_repair):
+        before_links = before_drain - budget * LINK_PASS_SHARE
+        with lock_waits_until(before_links):
             checked, updated = refresh_sync_caches(
-                rows, snapshot=snapshot, deadline=before_repair, rotation=refresh_rotation
+                rows, snapshot=snapshot, deadline=before_links, rotation=refresh_rotation, request_divergent=False
             )
-        # A row whose mapping is broken can't be mirrored at all — repair it so the next pass
-        # has something to mirror.
-        # The request limit too, so that a link callback cannot spend the drain's share.
-        with lock_waits_until(before_drain), requests_until(before_drain):
-            broken, attempted = reconcile_device_links(
-                rows, snapshot=snapshot, deadline=before_drain, rotation=repair_rotation
-            )
-        # LAST, and on its own candidate query: the repair above wrote the database while
-        # leaving `rows` stale in two of its three branches, so reusing that list here would
-        # skip a device repaired this tick or poll it on an id that no longer exists.
+        _mapped, by_id, by_owner = snapshot
+        # A slow inventory read proves no outage: the drain and the sweep read only per-device state.
+        outage = by_id is None and not snapshot_cut
+        links = None
+        if not outage:
+            # The request limit too, so that a link request cannot spend the drain's share.
+            with lock_waits_until(before_drain), requests_until(before_drain):
+                links = drain_link_requests(by_owner, deadline=before_drain, rotation=link_rotation)
+        # LAST, and on its own candidate query: the link pass above wrote the database.
         #
         # The one thing the fresh query must NOT re-litigate is a proven global outage. The
         # snapshot's `by_id is None` means the adapter did not answer at all, and per-device
         # isolation is the wrong tool there: every candidate would wait out the full read
         # timeout in turn, so a hundred of them can hold a five-minute job for the best part
         # of an hour. Skip the pass; the next tick is five minutes away.
-        _mapped, by_id, _by_identity = snapshot
         drained = drain_failed = polled = settle_failed = 0
         drain_started = settle_started = time.monotonic()
         # The drain guards each key, not its own candidate query, so an error there would
         # abort the tick before the sweep — the one pass that must always run.
-        # A slow inventory read proves no outage: the drain and the sweep read only per-device state.
-        outage = by_id is None and not snapshot_cut
         if snapshot_cut:
             logger.warning("RefreshDeviceSyncCacheJob: adapter snapshot reached its time limit")
         if outage:
@@ -426,13 +423,12 @@ class RefreshDeviceSyncCacheJob(_PluginSystemJob):
                 deadline=deadline, feed_deadline=deadline + SETTLEMENT_FEED_GRACE_SECONDS, rotation=rotation
             )
         logger.info(
-            "RefreshDeviceSyncCacheJob: %d checked, %d updated, %d broken, %d repair attempted, "
+            "RefreshDeviceSyncCacheJob: %d checked, %d updated, link pass %s, "
             "%d outbox drained, %d outbox failed, outbox drain %.3fs, "
             "%d settlement polled, %d settlement failed, settlement sweep %.3fs",
             checked,
             updated,
-            broken,
-            attempted,
+            links,
             drained,
             drain_failed,
             settle_started - drain_started,

@@ -280,7 +280,7 @@ def _device_is_managed(device_id) -> bool:
     per scope from the now-EMPTY overlay and ship it as ?delete_origin=true: the adapter
     reads an authorized full-replace to nothing and retracts every NSO-owned service from
     the LIVE device. Unmanaging is NetBox-side bookkeeping; the device config must not move
-    (the offboard DELETE is the only adapter call a teardown makes).
+    (the link retirement is the only adapter call a teardown makes).
     """
     from .models import NSODeviceManagement
 
@@ -663,43 +663,6 @@ def _push_interface_intent_for_device(device_id, adapter_device_id) -> None:
 #: The destination protocols a redistribution change can be scheduled against. It is the
 #: delivery key itself, so an unknown value names no renderer and must be refused, not sent.
 _REDISTRIBUTION_PROTOCOLS = ("ospf", "isis", "bgp")
-_MANAGEMENT_MIRROR_FIELDS = frozenset(
-    {
-        "adapter_device_id",
-        "adapter_incarnation_born",
-        "adapter_source_epoch",
-        "source_epoch_aware",
-        "source_rekey_pending",
-        "reset_pending_source_epoch",
-        "reset_pending_incarnation",
-        "reset_pending_born",
-        "reset_conflict_born",
-        "adapter_incarnation",
-        "adapter_link_error",
-        "adapter_link_attempted_at",
-        "adapter_link_attempt",
-        "adapter_link_outcome_attempt",
-        "settle_cursor_seq",
-        "settle_cursor_incarnation",
-        "settle_cursor_device_id",
-        "settle_stall_seq",
-        "settle_stall_attempts",
-        "settle_stall_first_seen_at",
-        "settle_evidence_error",
-        "onboard_status",
-        "onboard_error",
-        "onboarded_at",
-        "onboard_steps",
-        "onboard_job_id",
-        "last_sync_at",
-        "last_sync_status",
-        "degraded_surfaces",
-        "last_journaled_apply_job",
-        "state_snapshot",
-        "intent_push_attempts",
-        "intent_push_errors",
-    }
-)
 
 
 def redistribution_destinations() -> tuple[str, ...]:
@@ -725,193 +688,44 @@ def _schedule_redistribution_push(device_id, dest) -> None:
     _schedule_intent_push((device_id, dest))
 
 
-@receiver(pre_save, sender="netbox_nso_plugin.NSODeviceManagement")
-def remember_adapter_source(sender, instance, **kwargs):
-    """Verify that a source change already carries its fail-closed writer fence."""
-    from .renderer_writer import active_renderer_writer
-
-    if active_renderer_writer() is None:
-        return
-    if not instance.pk:
-        return
-    update_fields = kwargs.get("update_fields")
-    if update_fields and set(update_fields) <= _MANAGEMENT_MIRROR_FIELDS:
-        return
-    previous = sender.objects.filter(pk=instance.pk).values_list("nso_instance_id", "nso_device_name").first()
-    changed = previous is not None and previous != (instance.nso_instance_id, instance.nso_device_name)
-    if changed and not instance.source_rekey_pending:
-        from .intent_state import IntentMutationProtocolError
-
-        raise IntentMutationProtocolError("a management source change omitted its source-rekey fence")
-
-
-def _invalidate_source_admissions(instance) -> int:
-    """Fence every in-flight family body before a remote source rekey."""
-    from django.db.models import F
-
-    from .models import NSOFamilyReadState
-    from .read_gate import _RESET_FIELDS, delete_observations
-
-    delete_observations(instance)
-    return NSOFamilyReadState.objects.filter(management=instance).update(
-        **_RESET_FIELDS,
-        publication_sequence=F("publication_sequence") + 1,
-    )
-
-
-def _sync_source_change(instance, client) -> bool:
-    """Fence, call, then finalize a source rekey in two durable transactions."""
-    from django.db import transaction
-
-    from .apply_state import lock_device_intent_transaction, lock_order_scope
-    from .deployment import lock_mutation
-
-    management_model = type(instance)
-    expected_source = (instance.nso_instance_id, instance.nso_device_name)
-    with transaction.atomic(), lock_order_scope():
-        lock_mutation()
-        lock_device_intent_transaction(instance.device_id)
-        # of=("self",): without it the joined instance row is locked too, and every device shares it.
-        current = (
-            management_model.objects.select_for_update(of=("self",)).select_related("nso_instance").get(pk=instance.pk)
-        )
-        # An asynchronous provision that took the row owns its mapping too.
-        if (current.nso_instance_id, current.nso_device_name) != expected_source or current.onboard_status:
-            return False
-        invalidated = _invalidate_source_admissions(current)
-
-    from .adapter_client import AdapterError
-
-    try:
-        result = client.patch_device(
-            adapter_device_id=current.adapter_device_id,
-            nso_instance=current.nso_instance.adapter_instance_id,
-            nso_device_name=current.nso_device_name,
-        )
-    except AdapterError as exc:
-        # The old adapter mapping can disappear before the rekey runs. Onboard the new
-        # durable source identity and finalize it through the same fenced second phase.
-        if exc.code != "not_found":
-            raise
-        logger.warning(
-            "Rekey target %s is gone for NetBox device %s. Re-onboarding the new source.",
-            current.adapter_device_id,
-            current.device_id,
-        )
-        if not _onboard_into_adapter(current, client):
-            return False
-        instance.adapter_device_id = current.adapter_device_id
-        result = {"source_epoch": current.adapter_source_epoch}
-    if result.get("source_epoch") is None:
-        raise RuntimeError("adapter rekey response omitted source_epoch; publication remains fenced")
-    from .intent_state import IntentMutationProtocolError, footprint_for_instance, mirror_transaction
-    from .management_lifecycle import save_management
-
-    with mirror_transaction(footprint_for_instance(instance)):
-        current = management_model.objects.get(pk=instance.pk)
-        if (current.nso_instance_id, current.nso_device_name) != expected_source or current.onboard_status:
-            return False
-        source_epoch = result["source_epoch"]
-        source_aware = True
-        current.adapter_source_epoch = source_epoch
-        current.source_epoch_aware = source_aware
-        current.source_rekey_pending = False
-        current.reset_pending_source_epoch = source_epoch if invalidated else None
-        try:
-            save_management(
-                current,
-                update_fields=[
-                    "adapter_source_epoch",
-                    "source_epoch_aware",
-                    "source_rekey_pending",
-                    "reset_pending_source_epoch",
-                ],
-            )
-        except IntentMutationProtocolError:
-            latest = (
-                management_model.objects.filter(pk=instance.pk)
-                .values_list("nso_instance_id", "nso_device_name")
-                .first()
-            )
-            if latest != expected_source:
-                return False
-            raise
-    instance.adapter_source_epoch = source_epoch
-    instance.source_epoch_aware = source_aware
-    instance.source_rekey_pending = False
-    return True
-
-
-def _onboard_into_adapter(instance, client) -> bool:
-    """Register the device with the adapter and store the returned mapping on the row.
-
-    The adapter identity fields are admission metadata, not renderer content.
-    """
-    from .intent_state import footprint_for_instance, mirror_transaction
-    from .management_lifecycle import save_management
-
-    identity_fields = (
-        "onboard_status",
-        "device_id",
-        "nso_instance_id",
-        "nso_device_name",
-        "adapter_device_id",
-        "adapter_source_epoch",
-        "source_epoch_aware",
-        "source_rekey_pending",
-    )
-    expected = tuple(getattr(instance, field) for field in identity_fields)
-    with mirror_transaction(footprint_for_instance(instance)):
-        current = type(instance).objects.select_related("nso_instance").get(pk=instance.pk)
-        if tuple(getattr(current, field) for field in identity_fields) != expected:
-            return False
-        if current.onboard_status:
-            # An asynchronous provision owns the row, also when the caller read it after the provision took it.
-            return False
-        # Hold the source through registration so a concurrent rekey receives the new mapping.
-        result = client.onboard_device(
-            nso_instance=current.nso_instance.adapter_instance_id,
-            nso_device_name=current.nso_device_name,
-            netbox_device_id=current.device_id,
-        )
-        _invalidate_source_admissions(current)
-        current.adapter_device_id = result["id"]
-        current.adapter_source_epoch = result.get("source_epoch")
-        current.source_epoch_aware = result.get("source_epoch") is not None
-        save_management(
-            current,
-            update_fields=["adapter_device_id", "adapter_source_epoch", "source_epoch_aware"],
-        )
-    instance.adapter_device_id = current.adapter_device_id
-    instance.adapter_source_epoch = current.adapter_source_epoch
-    instance.source_epoch_aware = current.source_epoch_aware
-    return True
-
-
 @receiver(post_save, sender="netbox_nso_plugin.NSODeviceManagement")
-def sync_scope_to_adapter(sender, instance, created, update_fields=None, **kwargs):
-    """Run adapter side effects only after the management-row transaction commits."""
-    from .renderer_writer import active_renderer_writer
+def link_after_commit(sender, instance, created, update_fields=None, **kwargs):
+    """Run the row's adapter link after the web request's transaction commits, when a link input changed."""
+    from . import link_runner
 
-    if active_renderer_writer() is None:
-        return
-    _queue_scope_sync(sender, instance, created, update_fields=update_fields)
-
-
-def _queue_scope_sync(sender, instance, created, *, update_fields=None):
-    """Queue the adapter-link work for one sanctioned management-row save."""
-    from django.db import transaction
-
-    fields = set(update_fields or ())
-    if fields and fields <= _MANAGEMENT_MIRROR_FIELDS:
-        from .management_lifecycle import ONBOARD_EVIDENCE_FIELDS
-
-        completed_provision = fields == set(ONBOARD_EVIDENCE_FIELDS) and not instance.onboard_status
-        if not completed_provision:
+    if update_fields is not None and not created:
+        names = {instance._meta.get_field(name).attname for name in update_fields}
+        if not names & set(link_runner.LINK_INPUT_FIELDS):
             return
-    if getattr(instance, "onboard_status", "") in ("provisioning", "provision_failed"):
+    link_runner.schedule_fast_path(instance.pk)
+
+
+_DEVICE_ADDRESS_FIELDS = ("primary_ip4_id", "primary_ip6_id", "oob_ip_id")
+
+
+@receiver(pre_save, sender="dcim.Device")
+def _remember_device_addresses(sender, instance, **kwargs):
+    """Keep the stored management addresses of a managed device, for the link demand check below."""
+    instance._nso_stored_addresses = None
+    if instance.pk is None:
         return
-    transaction.on_commit(lambda: _sync_committed_scope_to_adapter(sender, instance.pk, created))
+    instance._nso_stored_addresses = sender.objects.filter(pk=instance.pk).values_list(*_DEVICE_ADDRESS_FIELDS).first()
+
+
+@receiver(post_save, sender="dcim.Device")
+def _request_link_on_address_change(sender, instance, created, **kwargs):
+    """Request a link for the management row of a device whose primary or out-of-band address changed."""
+    from . import link_runner
+    from .models import NSODeviceManagement
+
+    stored = getattr(instance, "_nso_stored_addresses", None)
+    if created or stored is None or stored == tuple(getattr(instance, name) for name in _DEVICE_ADDRESS_FIELDS):
+        return
+    management_pk = NSODeviceManagement.objects.filter(device_id=instance.pk).values_list("pk", flat=True).first()
+    if management_pk is None:
+        return
+    link_runner.request_link(management_pk)
+    link_runner.schedule_fast_path(management_pk)
 
 
 def _update_management_mirror(instance, **values):
@@ -920,280 +734,6 @@ def _update_management_mirror(instance, **values):
 
     # The row lock is enough: the device's full renderer footprint re-reads every interface it has.
     update_mirror_fields(instance, **values)
-
-
-#: The outcome of a link attempt that linked the device but could not save that on the row.
-LINK_NOT_RECORDED = object()
-
-
-def _start_link_attempt(instance, *, mapping=None) -> int | None:
-    """Take the next adapter link attempt number of the row, or None when the row is gone.
-
-    With *mapping*, also None when the row's :func:`_link_mapping` changed.
-    """
-    from django.db import transaction
-
-    with transaction.atomic():
-        locked = _locked_link_attempt(instance)
-        if locked is None:
-            return None
-        if mapping is not None and _link_mapping(_current_link_row(instance)) != mapping:
-            return None
-        current = locked[0] + 1
-        _update_management_mirror(instance, adapter_link_attempt=current)
-    return current
-
-
-def _record_link_error(instance, attempt, message, *, mapping=None) -> bool | None:
-    """Record this attempt's link outcome unless an attempt that started later has recorded its own.
-
-    With *mapping*, the outcome describes that :func:`_link_mapping` and is discarded when the row's mapping changed.
-    Return False when the row is gone, and None when the outcome was discarded.
-    """
-    from django.db import transaction
-
-    with transaction.atomic():
-        locked = _locked_link_attempt(instance)
-        if locked is None:
-            return False
-        # First, so that a later attempt's outcome for another mapping does not confirm this one.
-        if mapping is not None and _link_mapping(_current_link_row(instance)) != mapping:
-            logger.info("Discarded a link outcome about an earlier mapping of management row %s", instance.pk)
-            return None
-        if locked[1] >= attempt:
-            logger.info("Kept the adapter link outcome of a later attempt for management row %s", instance.pk)
-            return True
-        _update_management_mirror(instance, adapter_link_error=message, adapter_link_outcome_attempt=attempt)
-    return True
-
-
-def _current_link_row(instance):
-    """Read the row again with its NSO instance, under the row lock the caller holds."""
-    return type(instance).objects.select_related("nso_instance").get(pk=instance.pk)
-
-
-def _stored_link_row(instance):
-    """Read the committed row with its NSO instance, or None when the row is gone."""
-    return type(instance).objects.select_related("nso_instance").filter(pk=instance.pk).first()
-
-
-def _link_mapping(mgmt) -> tuple:
-    """Return the fields that the link sweep classifies a management row's adapter mapping by."""
-    return (
-        mgmt.onboard_status,
-        mgmt.device_id,
-        mgmt.nso_instance_id,
-        mgmt.nso_instance.adapter_instance_id,
-        mgmt.nso_device_name,
-        mgmt.adapter_incarnation,
-        mgmt.adapter_device_id,
-        mgmt.adapter_source_epoch,
-        mgmt.source_rekey_pending,
-    )
-
-
-def _locked_link_attempt(instance):
-    """Lock the management row and return its ``(adapter_link_attempt, adapter_link_outcome_attempt)``, or None."""
-    return (
-        type(instance)
-        .objects.select_for_update(of=("self",))
-        .filter(pk=instance.pk)
-        .values_list("adapter_link_attempt", "adapter_link_outcome_attempt")
-        .first()
-    )
-
-
-def _sync_committed_scope_to_adapter(sender, instance_pk, created):
-    """Push device + scope to the adapter whenever an NSODeviceManagement record is saved.
-
-    After setting scope, calls sync-notify so the adapter starts an immediate sync
-    rather than waiting for the next scheduled poll.
-
-    Gated during async onboarding: while a row is ``provisioning`` (the background
-    provision job hasn't finished) or ``provision_failed``, the NSO node may not exist
-    yet, so mapping/scope/sync would fail or race. The status-advance view clears the
-    status to "" on success and re-saves, which fires this handler normally.
-
-    Return this attempt's outcome: "" when it linked, the error message when it failed,
-    :data:`LINK_NOT_RECORDED` when it linked but the record failed, or None when it stopped without an outcome.
-    """
-    try:
-        instance = sender.objects.select_related("nso_instance", "device").get(pk=instance_pk)
-    except sender.DoesNotExist:
-        return None
-    if getattr(instance, "onboard_status", "") in ("provisioning", "provision_failed"):
-        return None
-    try:
-        attempt = _start_link_attempt(instance)
-    except Exception:  # noqa: BLE001 (an on_commit callback must not raise into the code that saved the row)
-        logger.exception("Could not start an adapter link attempt for management row %s", instance.pk)
-        return None
-    if attempt is None:
-        return None
-
-    from .adapter_client import AdapterError
-
-    notified_mapping = None
-    try:
-        linked = _link_to_adapter(instance, created)
-        if linked:
-            notified_mapping = _link_mapping(instance)
-            _notify_adapter(instance)
-    except Exception as exc:
-        logger.warning("Failed to sync scope to adapter for device %s: %s", instance.device_id, exc)
-        # Surface the failure on the row instead of only logging it: otherwise the device looks
-        # managed in NetBox while silently unlinked from the adapter (adapter_device_id stays None),
-        # with nothing mirrored/applied and no operator-visible signal.
-        from .adapter_client import public_error_message
-
-        message = (
-            public_error_message(exc)
-            if isinstance(exc, AdapterError)
-            else "The adapter link failed. See the server log."
-        )
-        instance.adapter_link_error = message
-        # Persist for the tab banner ONLY if the failure didn't already break the surrounding
-        # transaction: a DB-origin error in the try (e.g. a bad adapter response fed into the
-        # adapter_device_id update) marks the connection needs_rollback, and writing then raises
-        # TransactionManagementError — and that save is rolling back regardless, so recording is moot.
-        from django.db import connection
-
-        # A notify failure describes the mapping this attempt confirmed, so a replaced mapping discards it.
-        if (
-            not connection.needs_rollback
-            and _record_link_outcome(instance, attempt, message, mapping=notified_mapping) is None
-        ):
-            return None
-        return message
-    if not linked:
-        return None
-    # Linking succeeded — clear any error left by a prior failed attempt so the tab banner
-    # goes away. The row is read again under its lock: an older attempt can record its error after this load.
-    recorded = _record_link_outcome(instance, attempt, "", mapping=notified_mapping)
-    if recorded is None:
-        return None
-    return "" if recorded else LINK_NOT_RECORDED
-
-
-def _link_to_adapter(instance, created) -> bool:
-    """Onboard or re-key the row and push its control state.
-
-    Return False when the attempt stopped without an outcome to record.
-    """
-    from . import adapter_client as client
-    from .adapter_client import AdapterError
-
-    if created or instance.adapter_device_id is None:
-        linked = _onboard_into_adapter(instance, client)
-    elif instance.source_rekey_pending:
-        # _sync_source_change recovers a dead mapping itself — it owns the fencing state.
-        linked = _sync_source_change(instance, client)
-    else:
-        linked = True
-    if not linked:
-        return False
-
-    from .management_lifecycle import push_management_control
-
-    before_push = _stored_link_row(instance)
-    try:
-        pushed = push_management_control(instance.device_id)
-    except AdapterError as exc:
-        # The stored id points at an adapter device row that no longer exists (a provision
-        # that rolled back, a manual delete, a restored DB). Without this the branch above
-        # never re-onboards — the id is set — so every push 404s forever and even the tab's
-        # "Retry adapter link" can't heal it. Only 'not_found' proves the id is dead; any
-        # other error is an outage and must not mint a second device row.
-        if exc.code != "not_found":
-            raise
-        logger.warning(
-            "Adapter no longer has device %s for NetBox device %s — re-onboarding",
-            instance.adapter_device_id,
-            instance.device_id,
-        )
-        if not _onboard_into_adapter(instance, client):
-            return False
-        before_push = _stored_link_row(instance)
-        pushed = push_management_control(instance.device_id)
-    if not pushed:
-        # The row or its addresses changed under the push. The renderer audit sends the new control state.
-        logger.info("Adapter link for management row %s sent no control state; it records no outcome", instance.pk)
-        return False
-    current = _stored_link_row(instance)
-    if (
-        before_push is None
-        or current is None
-        or _link_mapping(before_push) != _link_mapping(instance)
-        or _link_mapping(current) != _link_mapping(before_push)
-    ):
-        # The push read the row again, so it may have sent to a mapping this attempt did not link. Confirm neither.
-        logger.info("Adapter link for management row %s saw its mapping change; it records no outcome", instance.pk)
-        return False
-    return True
-
-
-def _notify_adapter(instance):
-    """Ask the adapter to sync the linked device now instead of at its next poll."""
-    from . import adapter_client as client
-
-    notify_result = client.sync_notify(instance.adapter_device_id)
-    if notify_result and notify_result.get("job_id"):
-        logger.debug(
-            "Sync-notify sent for device %s, job_id=%s",
-            instance.device_id,
-            notify_result["job_id"],
-        )
-
-
-def _record_link_outcome(instance, attempt, message, *, mapping=None) -> bool | None:
-    """Record the callback's outcome, and return False when the write failed or the row is gone.
-
-    None means that the row's mapping is no longer *mapping*. A write failure is logged: it is not an adapter link failure.
-    """
-    try:
-        return _record_link_error(instance, attempt, message, mapping=mapping)
-    except Exception:  # noqa: BLE001 (an on_commit callback must not raise into the code that saved the row)
-        logger.exception("Could not record the adapter link outcome for management row %s", instance.pk)
-        return False
-
-
-@receiver(post_delete, sender="netbox_nso_plugin.NSODeviceManagement")
-def offboard_device_from_adapter(sender, instance, **kwargs):
-    """Remove the device from the adapter once the management row's deletion COMMITS.
-
-    Deferred to on_commit for two reasons. A rolled-back delete must not have already
-    offboarded the device adapter-side; and while the deleting transaction is open the row is
-    still visible to other connections, so a concurrent save (or the periodic link repair)
-    could see the mapping, get a 404 from the just-deleted adapter device, and re-onboard a
-    fresh row that nothing then owns — this handler has already fired against the old id.
-    """
-    from .renderer_writer import active_renderer_writer
-
-    origin = kwargs.get("origin")
-    origin_meta = getattr(origin, "_meta", None) or getattr(getattr(origin, "model", None), "_meta", None)
-    cascaded_from_device = getattr(origin_meta, "label_lower", None) == "dcim.device"
-    if active_renderer_writer() is None and not cascaded_from_device:
-        return
-    _queue_adapter_offboard(instance)
-
-
-def _queue_adapter_offboard(instance):
-    """Queue adapter offboarding for one sanctioned management-row delete."""
-    if instance.adapter_device_id is None:
-        return
-    from django.db import transaction
-
-    from . import adapter_client as client
-
-    adapter_device_id = instance.adapter_device_id
-
-    def _offboard():
-        try:
-            client.delete_device(adapter_device_id)
-        except Exception as exc:  # noqa: BLE001 — best-effort; never block the NetBox delete
-            logger.warning("Failed to offboard device %s from adapter: %s", adapter_device_id, exc)
-
-    transaction.on_commit(_offboard)
 
 
 @receiver(post_save, sender="netbox_nso_plugin.NSOFailoverSettings")
@@ -1252,14 +792,8 @@ def push_intent_on_accept(sender, instance, **kwargs):
         return
     if not _converted_writer_owns_content(device_id, "interface"):
         return
-    try:
-        mgmt = NSODeviceManagement.objects.get(device_id=device_id)
-    except NSODeviceManagement.DoesNotExist:
+    if not NSODeviceManagement.objects.filter(device_id=device_id).exists():
         return
-
-    if mgmt.adapter_device_id is None:
-        return
-
     _schedule_intent_push((device_id, "interface"))
 
 
@@ -1691,9 +1225,6 @@ def _on_snmp_state_save(sender, instance, **kwargs):
     except NSODeviceManagement.DoesNotExist:
         return
 
-    if mgmt.adapter_device_id is None:
-        return
-
     device_id = mgmt.device_id
     if not _converted_writer_owns_content(device_id, "snmp"):
         return
@@ -1771,9 +1302,6 @@ def _on_logging_state_save(sender, instance, **kwargs):
     except NSODeviceManagement.DoesNotExist:
         return
 
-    if mgmt.adapter_device_id is None:
-        return
-
     device_id = mgmt.device_id
     if not _converted_writer_owns_content(device_id, "logging"):
         return
@@ -1843,9 +1371,6 @@ def _on_svi_state_save(sender, instance, **kwargs):
     try:
         mgmt = instance.management
     except NSODeviceManagement.DoesNotExist:
-        return
-
-    if mgmt.adapter_device_id is None:
         return
 
     device_id = mgmt.device_id
@@ -1920,9 +1445,6 @@ def _on_subinterface_state_save(sender, instance, **kwargs):
     except NSODeviceManagement.DoesNotExist:
         return
 
-    if mgmt.adapter_device_id is None:
-        return
-
     device_id = mgmt.device_id
     if not _converted_writer_owns_content(device_id, "subinterface"):
         return
@@ -1977,9 +1499,6 @@ def _on_mtu_state_save(sender, instance, **kwargs):
     except NSODeviceManagement.DoesNotExist:
         return
 
-    if mgmt.adapter_device_id is None:
-        return
-
     device_id = mgmt.device_id
     if not _converted_writer_owns_content(device_id, "interface_mtu"):
         return
@@ -2028,9 +1547,6 @@ def _on_vlan_state_save(sender, instance, **kwargs):
     try:
         mgmt = instance.management
     except NSODeviceManagement.DoesNotExist:
-        return
-
-    if mgmt.adapter_device_id is None:
         return
 
     device_id = mgmt.device_id
@@ -2164,9 +1680,6 @@ def _on_bfd_state_save(sender, instance, **kwargs):
     try:
         mgmt = instance.management
     except NSODeviceManagement.DoesNotExist:
-        return
-
-    if mgmt.adapter_device_id is None:
         return
 
     device_id = mgmt.device_id
@@ -2331,9 +1844,6 @@ def _on_static_route_state_save(sender, instance, **kwargs):
     except NSODeviceManagement.DoesNotExist:
         return
 
-    if mgmt.adapter_device_id is None:
-        return
-
     device_id = mgmt.device_id
     if not _converted_writer_owns_content(device_id, "static_route"):
         return
@@ -2352,7 +1862,7 @@ def _on_static_route_state_delete(sender, instance, **kwargs):
         mgmt = instance.management
     except NSODeviceManagement.DoesNotExist:
         return
-    if mgmt.adapter_device_id is None or not _converted_writer_owns_content(mgmt.device_id, "static_route"):
+    if not _converted_writer_owns_content(mgmt.device_id, "static_route"):
         return
     transition = _static_route_delete_transition(instance, instance.static_route_id)
     _schedule_intent_push((mgmt.device_id, "static_route"), transitions=(transition,))
@@ -2499,8 +2009,6 @@ def _on_isis_flex_algo_state_save(sender, instance, **kwargs):
         mgmt = instance.management
     except NSODeviceManagement.DoesNotExist:
         return
-    if mgmt.adapter_device_id is None:
-        return
     device_id, _adapter_device_id = mgmt.device_id, mgmt.adapter_device_id
     if _converted_writer_owns_content(device_id, "isis_flex_algo"):
         _schedule_intent_push((device_id, "isis_flex_algo"))
@@ -2559,9 +2067,6 @@ def _on_l2_sap_state_save(sender, instance, **kwargs):
     try:
         mgmt = instance.management
     except NSODeviceManagement.DoesNotExist:
-        return
-
-    if mgmt.adapter_device_id is None:
         return
 
     device_id = mgmt.device_id
@@ -2672,7 +2177,7 @@ def _on_lacp_state_save(sender, instance, **kwargs):
                 switching_preparation.record(mgmt, "lacp", instance.interface.name)
         elif sm.is_owned(instance.status) and not instance.vpc_sensitive:
             switching_preparation.cancel(mgmt, "lacp", instance.interface.name)
-    if mgmt.adapter_device_id is None or not mgmt.auto_apply:
+    if not mgmt.auto_apply:
         return
     _schedule_intent_push((device_id, "lacp"))
 
@@ -2741,7 +2246,7 @@ def _on_switchport_state_save(sender, instance, **kwargs):
             switching_preparation.record(mgmt, "switchport", instance.interface.name)
     elif sm.is_owned(instance.status):
         switching_preparation.cancel(mgmt, "switchport", instance.interface.name)
-    if mgmt.adapter_device_id is None or not mgmt.auto_apply:
+    if not mgmt.auto_apply:
         return
     if "created" in kwargs and not sm.is_owned(instance.status):
         from .renderer_writer import active_renderer_writer
@@ -2869,9 +2374,6 @@ def _on_isis_interface_state_save(sender, instance, **kwargs):
     except NSODeviceManagement.DoesNotExist:
         return
 
-    if mgmt.adapter_device_id is None:
-        return
-
     device_id = mgmt.device_id
     if _converted_writer_owns_content(device_id, "isis"):
         _schedule_intent_push((device_id, "isis"))
@@ -2886,9 +2388,6 @@ def _on_isis_instance_state_save(sender, instance, **kwargs):
     try:
         mgmt = instance.management
     except NSODeviceManagement.DoesNotExist:
-        return
-
-    if mgmt.adapter_device_id is None:
         return
 
     device_id = mgmt.device_id
@@ -3111,9 +2610,6 @@ def _on_bgp_peer_state_save(sender, instance, **kwargs):
     except NSODeviceManagement.DoesNotExist:
         return
 
-    if mgmt.adapter_device_id is None:
-        return
-
     device_id = mgmt.device_id
     if _converted_writer_owns_content(device_id, "bgp"):
         _schedule_intent_push((device_id, "bgp"))
@@ -3140,9 +2636,6 @@ def _on_redistribution_state_save(sender, instance, **kwargs):
     try:
         mgmt = instance.management
     except NSODeviceManagement.DoesNotExist:
-        return
-
-    if mgmt.adapter_device_id is None:
         return
 
     if _converted_writer_owns_content(mgmt.device_id, instance.dest_protocol):
@@ -3573,9 +3066,6 @@ def _on_route_policy_state_save(sender, instance, **kwargs):
     except NSODeviceManagement.DoesNotExist:
         return
 
-    if mgmt.adapter_device_id is None:
-        return
-
     device_id = mgmt.device_id
     if _converted_writer_owns_content(device_id, "route_policy"):
         _schedule_intent_push((device_id, "route_policy"))
@@ -3835,9 +3325,6 @@ def _on_ospf_instance_state_save(sender, instance, **kwargs):
     except NSODeviceManagement.DoesNotExist:
         return
 
-    if mgmt.adapter_device_id is None:
-        return
-
     device_id = mgmt.device_id
     if _converted_writer_owns_content(device_id, "ospf"):
         _schedule_intent_push((device_id, "ospf"))
@@ -3852,9 +3339,6 @@ def _on_ospf_interface_state_save(sender, instance, **kwargs):
     try:
         mgmt = instance.management
     except NSODeviceManagement.DoesNotExist:
-        return
-
-    if mgmt.adapter_device_id is None:
         return
 
     device_id = mgmt.device_id

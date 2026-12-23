@@ -652,8 +652,7 @@ class TestOffboardingAbandonsTheClaim(_ClaimCase):
         from netbox_nso_plugin import drain
 
         claimed = self._claim_with_authority()
-        with patch("netbox_nso_plugin.adapter_client.delete_device"):
-            self.mgmt.delete()
+        self.mgmt.delete()
 
         config, session = self.adapter.patches()
         with config, session:
@@ -675,8 +674,7 @@ class TestOffboardingAbandonsTheClaim(_ClaimCase):
         config, session = self.adapter.patches()
         with config, session:
             response = drain.send_claim(claimed)
-        with patch("netbox_nso_plugin.adapter_client.delete_device"):
-            self.mgmt.delete()
+        self.mgmt.delete()
 
         assert drain.settle(claimed, response) == drain.SUPERSEDED
 

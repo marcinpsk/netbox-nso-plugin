@@ -28,8 +28,11 @@ become intent that is applied back to the device through NSO (reconcile-mode com
   **Apply**, with job polling.
 - Device onboarding NetBox → NSO (create node, fetch host keys, sync-from) from the
   NSO Devices dashboard.
-- Exposes `NSODeviceManagement` at `/api/plugins/nso/device-management/` for the
-  adapter's self-healing reconcile path.
+- One durable adapter link per managed device: a change of the device, its NSO identity or
+  its control settings makes a link owed; one fenced request binds the adapter device and
+  replaces its control state. The tab shows "Adapter link pending" until the link is recorded,
+  and intent and adapter actions wait for it. A deleted or moved record retires its adapter device.
+- Exposes `NSODeviceManagement` at `/api/plugins/nso/device-management/`.
 
 ## Requirements
 
@@ -194,3 +197,17 @@ Active or repeatable selections, unresolved executions, current badges, fences, 
 referenced prior snapshots retain their evidence.
 Listed adapter generations retain all consumed carrier certificates for historical recovery.
 The pruning scan requires a reachable adapter with a stable store identity.
+
+### Restore
+
+A plugin database restore must not meet adapter link requests from before the restore.
+Do these steps in this order:
+
+1. Stop every plugin process (web, RQ workers) before you replace the database.
+2. Restore the database, then restart the adapter. The restart drops the link requests in flight.
+3. Run `nso_intent_restore` before you start the plugin processes. It reads the adapter's link
+   fence, moves the plugin link sequence above it, and makes every management row owe a link
+   under a source fence before the deployment gate opens.
+
+An adapter store restore rotates the store incarnation. The plugin adopts the new incarnation
+and requests a link for every row.

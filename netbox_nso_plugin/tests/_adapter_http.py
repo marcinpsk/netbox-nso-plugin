@@ -112,7 +112,6 @@ def patch_matching_control_state(test_case):
             "netbox_nso_plugin.adapter_client.get_scope",
             return_value={"attributes": [], "auto_apply": False, "sync_before_apply": True},
         ),
-        patch("netbox_nso_plugin.adapter_client.set_scope", return_value={}),
     )
     for patcher in patchers:
         patcher.start()

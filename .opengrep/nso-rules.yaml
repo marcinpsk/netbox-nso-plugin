@@ -1412,3 +1412,57 @@ rules:
       - focus-metavariable: $STAMP
     paths:
       include: ["netbox_nso_plugin/provision_lifecycle.py", "netbox_nso_plugin/sync_cache.py"]
+
+  - id: nso-link-send-outside-runner
+    languages: [python]
+    severity: ERROR
+    message: Only link_runner sends a link or a retirement, under a claim and its write-time sequence (#1930).
+    pattern-either:
+      - pattern: $C.link_device(...)
+      - pattern: link_device(...)
+      - pattern: $C.unlink_device(...)
+      - pattern: unlink_device(...)
+    paths:
+      include: ["netbox_nso_plugin/**/*.py"]
+      exclude: ["**/tests/**", "netbox_nso_plugin/link_runner.py"]
+
+  - id: nso-link-record-outside-runner
+    languages: [python]
+    severity: ERROR
+    message: Only link_runner records a link outcome; a write elsewhere bypasses the claim token (#1930).
+    pattern-either:
+      - pattern: $X.link_served = $V
+      - pattern: $X.link_claim_token = $V
+      - pattern: $X.link_control_seq = $V
+      - pattern: $X.adapter_link_error = $V
+      - pattern: $Q.update(..., link_served=$V, ...)
+      - pattern: $Q.update(..., link_claim_token=$V, ...)
+      - pattern: $Q.update(..., link_control_seq=$V, ...)
+      - pattern: $Q.update(..., adapter_link_error=$V, ...)
+      - pattern: update_mirror_fields(..., adapter_link_error=$V, ...)
+      - pattern: $M.update_mirror_fields(..., adapter_link_error=$V, ...)
+    paths:
+      include: ["netbox_nso_plugin/**/*.py"]
+      exclude: ["**/tests/**", "netbox_nso_plugin/link_runner.py"]
+
+  - id: nso-link-request-direct-bump
+    languages: [python]
+    severity: ERROR
+    message: Ask for link work through link_runner.request_link, not with a direct counter write (#1930).
+    pattern-either:
+      - pattern: $Q.update(..., link_requested=$V, ...)
+      - pattern: $X.link_requested = $V
+    paths:
+      include: ["netbox_nso_plugin/**/*.py"]
+      exclude: ["**/tests/**", "netbox_nso_plugin/link_runner.py"]
+
+  - id: nso-bare-device-delete-outside-provision
+    languages: [python]
+    severity: ERROR
+    message: The bare-id adapter DELETE stays for provision cleanup only; retire a row's device through the link (#1930, #1937).
+    pattern-either:
+      - pattern: $C.delete_provisioned_device(...)
+      - pattern: delete_provisioned_device(...)
+    paths:
+      include: ["netbox_nso_plugin/**/*.py"]
+      exclude: ["**/tests/**", "netbox_nso_plugin/provision_lifecycle.py"]

@@ -447,7 +447,7 @@ def sweep_static_route_settlements(
     the last device this one reached, so a cut tail is not starved.
 
     This independent clock can recover when the adapter cannot deliver callbacks.
-    Query candidates after link repair so each poll uses the current mapping.
+    Query candidates after the link pass so each poll uses the current mapping.
     Include every registered delivery scope and every sent selection that cadence or retry can still execute.
     Include every device with a resume request from an acknowledgement.
     Keep each device's failure separate so one outage does not stop the sweep.

@@ -20,6 +20,7 @@ from netbox_nso_plugin.models import (
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 from netbox_nso_plugin.vlan_reconciler import _device_vlan_group
 
+from ._link_case import mark_link_served
 from ._outbox_case import ReceiptAdapter, without_commit_drain
 from ._ownership_case import acquire_overlay, save_overlay_fixture
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
@@ -1148,8 +1149,7 @@ class TestVlanReconciler(IntentPushResetMixin, TestCase):
         from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.vlan_reconciler import reconcile_vlan_database
 
-        self.management.adapter_device_id = 42
-        self.management.save()
+        mark_link_served(self.management, adapter_device_id=42, source_epoch=None)
         rows = reconcile_vlan_database(
             self.device, {"vlans": [{"vlan_id": 5, "name": ""}, {"vlan_id": 7, "name": "V7"}]}
         )
@@ -1172,8 +1172,7 @@ class TestVlanReconciler(IntentPushResetMixin, TestCase):
         from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.vlan_reconciler import reconcile_vlan_database
 
-        self.management.adapter_device_id = 42
-        self.management.save()
+        mark_link_served(self.management, adapter_device_id=42, source_epoch=None)
         (row,) = reconcile_vlan_database(self.device, {"vlans": [{"vlan_id": 5, "name": ""}]})
         row.vlan.name = "STORAGE"
         row.vlan.save()
@@ -2109,6 +2108,7 @@ class TestVlanWritePath(IntentPushResetMixin, TestCase):
         cls.management = NSODeviceManagement.objects.create(
             device=cls.device, nso_instance=cls.instance, nso_device_name="vlan-router-vwp", adapter_device_id=77
         )
+        mark_link_served(cls.management, source_epoch=None)
 
     def _state(self, vid=2213, name="OLD", status="imported", device_name="OLD"):
         group = _device_vlan_group(self.device)
@@ -2209,6 +2209,7 @@ class TestVlanApplyPush(_CascadeFlushMixin, IntentPushResetMixin, TransactionTes
             self.management = NSODeviceManagement.objects.create(
                 device=self.device, nso_instance=instance, nso_device_name="vlan-router-vap", adapter_device_id=77
             )
+            mark_link_served(self.management, source_epoch=None)
             vlan = VLAN.objects.create(group=_device_vlan_group(self.device), vid=2213, name="OLD")
             self.state = acquire_overlay(
                 NSOVLANState, management=self.management, vlan=vlan, device_name="OLD", status="in_sync"

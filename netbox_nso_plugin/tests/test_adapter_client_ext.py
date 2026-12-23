@@ -534,7 +534,7 @@ class TestTheRequestLimitCutsOnlyReads(unittest.TestCase):
         from netbox_nso_plugin import adapter_client
 
         with adapter_client.requests_until(time.monotonic() + 0.5):
-            answer = adapter_client.patch_device(7, nso_device_name="renamed")
+            answer = adapter_client.trigger_sync(7)
 
         self.assertEqual(answer, {"id": 7})
 
@@ -797,62 +797,6 @@ class TestAdapterClientRemainingFunctions(unittest.TestCase):
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_BASE_CFG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_patch_device_both_fields(self, mock_s, _cfg):
-        from netbox_nso_plugin.adapter_client import patch_device
-
-        session = self._make_session(200, {"id": 5})
-        mock_s.return_value = session
-        patch_device(5, nso_instance="prod", nso_device_name="rtr")
-
-        _, kwargs = session.request.call_args
-        self.assertEqual(kwargs["json"]["nso_instance"], "prod")
-        self.assertEqual(kwargs["json"]["nso_device_name"], "rtr")
-
-    @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_BASE_CFG)
-    @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_patch_device_one_field(self, mock_s, _cfg):
-        from netbox_nso_plugin.adapter_client import patch_device
-
-        session = self._make_session(200, {"id": 5})
-        mock_s.return_value = session
-        patch_device(5, nso_device_name="new-name")
-
-        _, kwargs = session.request.call_args
-        self.assertNotIn("nso_instance", kwargs["json"])
-        self.assertEqual(kwargs["json"]["nso_device_name"], "new-name")
-
-    @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_BASE_CFG)
-    @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_set_scope_includes_failover_ips_when_passed(self, mock_s, _cfg):
-        """primary_ip/oob_ip are sent (incl. explicit None to clear) when passed."""
-        from netbox_nso_plugin.adapter_client import set_scope
-
-        session = self._make_session(200, {"device_id": 5})
-        mock_s.return_value = session
-        set_scope(5, ["description"], primary_ip="10.0.0.1", oob_ip=None)
-
-        _, kwargs = session.request.call_args
-        self.assertEqual(kwargs["json"]["primary_ip"], "10.0.0.1")
-        self.assertIn("oob_ip", kwargs["json"])  # explicit None included → clears adapter-side
-        self.assertIsNone(kwargs["json"]["oob_ip"])
-
-    @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_BASE_CFG)
-    @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_set_scope_omits_failover_ips_when_not_passed(self, mock_s, _cfg):
-        """Omitting primary_ip/oob_ip leaves the keys out → adapter preserves stored values."""
-        from netbox_nso_plugin.adapter_client import set_scope
-
-        session = self._make_session(200, {"device_id": 5})
-        mock_s.return_value = session
-        set_scope(5, ["description"], auto_apply=True)
-
-        _, kwargs = session.request.call_args
-        self.assertNotIn("primary_ip", kwargs["json"])
-        self.assertNotIn("oob_ip", kwargs["json"])
-        self.assertTrue(kwargs["json"]["auto_apply"])
-
-    @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_BASE_CFG)
-    @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_provision_device_includes_oob_ip(self, mock_s, _cfg):
         """oob_ip is included in the provision payload only when set (None → omitted)."""
         from netbox_nso_plugin.adapter_client import provision_device
@@ -867,11 +811,14 @@ class TestAdapterClientRemainingFunctions(unittest.TestCase):
             "cisco-ios-cli-6.114",
             "network",
             provision_attempt_id=attempt_id,
+            netbox_device_id=42,
+            link_seq=1311,
             oob_ip="192.0.2.5",
         )
         _, kwargs = session.request.call_args
         self.assertEqual(kwargs["json"]["provision_attempt_id"], attempt_id)
         self.assertEqual(kwargs["json"]["oob_ip"], "192.0.2.5")
+        self.assertEqual((kwargs["json"]["netbox_device_id"], kwargs["json"]["link_seq"]), (42, 1311))
 
         provision_device(
             "prod",
@@ -880,6 +827,8 @@ class TestAdapterClientRemainingFunctions(unittest.TestCase):
             "cisco-ios-cli-6.114",
             "network",
             provision_attempt_id=attempt_id,
+            netbox_device_id=42,
+            link_seq=1311,
         )
         _, kwargs = session.request.call_args
         self.assertNotIn("oob_ip", kwargs["json"])
@@ -914,18 +863,6 @@ class TestAdapterClientRemainingFunctions(unittest.TestCase):
         self.assertEqual(args[0], "GET")
         self.assertTrue(args[1].endswith("/api/v1/config/failover"))
         self.assertIs(result["deployment_enabled"], False)
-
-    @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_BASE_CFG)
-    @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_delete_device_no_error(self, mock_s, _cfg):
-        from netbox_nso_plugin.adapter_client import delete_device
-
-        session = self._make_session(204, None, b"")
-        mock_s.return_value = session
-        delete_device(42)  # should not raise
-        session.request.assert_called_once()
-        args, _ = session.request.call_args
-        self.assertEqual(args[0], "DELETE")
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_BASE_CFG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
@@ -1579,22 +1516,6 @@ class TestAdapterClientRemainingFunctions(unittest.TestCase):
             get_deployment_evidence(5, ["8a2c9231-7ad8-4b17-a4b8-f5b4df745dd8"])
 
         self.assertEqual(raised.exception.code, "invalid_response")
-
-    @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_BASE_CFG)
-    @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_sync_notify_non_conflict_error_propagates(self, mock_s, _cfg):
-        """sync_notify re-raises AdapterError when code != conflict."""
-        from netbox_nso_plugin.adapter_client import AdapterError, sync_notify
-
-        session = make_session()
-        session.request.return_value = _mock_response(
-            503, {"error": {"code": "nso_unreachable", "message": "down", "detail": {}}}
-        )
-        mock_s.return_value = session
-
-        with self.assertRaises(AdapterError) as ctx:
-            sync_notify(5)
-        self.assertEqual(ctx.exception.code, "nso_unreachable")
 
 
 class TestGetApplyDiffOutformat(TestCase):

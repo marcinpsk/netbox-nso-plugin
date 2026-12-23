@@ -50,7 +50,7 @@ def device_mgmt_addresses(device) -> tuple[str | None, str | None]:
     """Resolve a device's ``(primary, OOB)`` management host strings.
 
     The **single** source of management-address resolution, shared by onboarding and the
-    failover scope push (``signals.sync_scope_to_adapter`` → ``set_scope``). Keeping both on
+    adapter link's control document (``link_runner``). Keeping both on
     this one helper guarantees the address NSO is provisioned over and the addresses the
     failover loop probes can never diverge — there is no second selection code path. Either
     element may be ``None`` (a freshly-deployed box with no primary yet; a device with no OOB).
@@ -237,16 +237,24 @@ def _provision_identity(device_id, instance, nso_name, *, lock_device):
 
 
 def _lock_provision_identity(device_id, instance, nso_name):
-    """Lock one provision identity, including its NetBox device row."""
+    """Lock one provision identity, including its NetBox device row.
+
+    The device intent lock (L4) comes first, before the instance row and any tombstone (#1930 rule A).
+    """
+    from .apply_state import lock_device_intent_transaction
     from .models import NSOInstance
 
+    lock_device_intent_transaction(device_id)
     # Serialize sequence allocation for claims on the same adapter instance.
     NSOInstance.objects.select_for_update(no_key=True).get(pk=instance.pk)
     return _provision_identity(device_id, instance, nso_name, lock_device=True)
 
 
 def _lock_provision_tombstone_identity(device_id, instance, nso_name):
-    """Lock one in-flight identity without locking its NetBox device row."""
+    """Lock one in-flight identity without locking its NetBox device row; L4 comes first (#1930 rule A)."""
+    from .apply_state import lock_device_intent_transaction
+
+    lock_device_intent_transaction(device_id)
     return _provision_identity(device_id, instance, nso_name, lock_device=False)
 
 
@@ -269,9 +277,22 @@ def _provision_attempt_detail(tombstone):
     return detail
 
 
+#: Members of a canonical provision request that the attempt allocates, not the operator.
+_ATTEMPT_MEMBERS = ("provision_attempt_id", "link_seq")
+RETIREMENT_PENDING_MESSAGE = (
+    "The adapter device of an earlier NSO management record of this device is still being retired. "
+    "Provision the device again after the retirement ends."
+)
+
+
 def _claim_provision_attempt(locked_device, instance, nso_name, request_body):
-    """Reuse one identical open attempt, create one, or return conflict detail."""
-    from .models import NSOProvisionTombstone
+    """Reuse one identical open attempt, create one, or return conflict detail.
+
+    A new attempt allocates its link sequence here, under the device intent lock, and is
+    refused while a retirement for the NetBox device is pending (#1930).
+    """
+    from .link_runner import allocate_link_seq
+    from .models import NSOLinkRetirement, NSOProvisionTombstone
 
     tombstone = (
         NSOProvisionTombstone.objects.filter(state="open")
@@ -284,7 +305,7 @@ def _claim_provision_attempt(locked_device, instance, nso_name, request_body):
     )
     if tombstone is not None:
         canonical_body = {
-            key: value for key, value in tombstone.canonical_request.items() if key != "provision_attempt_id"
+            key: value for key, value in tombstone.canonical_request.items() if key not in _ATTEMPT_MEMBERS
         }
         exact_identity = (
             tombstone.netbox_device_id == locked_device.pk
@@ -294,6 +315,9 @@ def _claim_provision_attempt(locked_device, instance, nso_name, request_body):
         if exact_identity and canonical_body == request_body:
             return tombstone, None, False
         return None, _provision_attempt_detail(tombstone), False
+
+    if NSOLinkRetirement.objects.filter(netbox_device_id=locked_device.pk).exists():
+        return None, {"reason": "retirement_pending"}, False
 
     last_sequence = (
         NSOProvisionTombstone.objects.filter(
@@ -308,6 +332,7 @@ def _claim_provision_attempt(locked_device, instance, nso_name, request_body):
     )
     tombstone = NSOProvisionTombstone(
         attempt_sequence=last_sequence + 1,
+        link_seq=allocate_link_seq(),
         netbox_device_id=locked_device.pk,
         nso_instance=instance.adapter_instance_id,
         nso_device_name=nso_name,
@@ -316,6 +341,7 @@ def _claim_provision_attempt(locked_device, instance, nso_name, request_body):
     tombstone.canonical_request = {
         **request_body,
         "provision_attempt_id": str(tombstone.provision_attempt_id),
+        "link_seq": tombstone.link_seq,
     }
     tombstone.save(force_insert=True)
     return tombstone, None, True
@@ -475,10 +501,12 @@ def _submit_claimed_provision(instance, tombstone, result, *, claim_was_new, onb
                 adapter_job_id="",
             ).update(adapter_job_id=job_id)
 
-            # The post_save signal stays gated while NSO builds the node. The tombstone
-            # sweep records the terminal outcome and re-fires it after successful completion.
+            # The row owes no link while it provisions. The tombstone sweep records the terminal
+            # outcome; a successful completion clears onboard_status, which makes the link owed.
             management = _provision_management(locked_device, instance, nso_name, onboarded_at)
             management.onboard_job_id = job_id
+            # Its key can hold the NetBox device in the adapter until the first bind (#1930 rule C).
+            management.provision_attempt_id = tombstone.provision_attempt_id
             row_savepoint = transaction.savepoint()
             save_management(management)
             try:
@@ -518,10 +546,10 @@ def onboard_candidate(device, instance, *, ned_id=None, admin_state="unlocked", 
     mapping; resolves the management address via :func:`device_mgmt_addresses` (primary,
     or OOB when there is no primary yet) and passes BOTH to the adapter so its failover
     bootstrap picks the reachable one; **enqueues** the adapter's ``/devices/provision``
-    job (create node, fetch host keys, unlock, and sync from) and immediately creates the
-    NSODeviceManagement row in ``provisioning`` status. The row's post_save signal is
-    *gated* on that status, so the adapter mapping, scope push, and sync notification do not
-    fire until the tombstone sweep records successful completion.
+    job (create node, fetch host keys, unlock, sync from, and map the NetBox device under the
+    attempt's link sequence) and immediately creates the NSODeviceManagement row in
+    ``provisioning`` status. The row owes no link in that status, so its first bind waits until
+    the tombstone sweep records successful completion.
 
     Provisioning is async because it can take minutes (probe an unreachable primary,
     bootstrap over OOB, then a full sync-from). This is longer than the plugin's adapter
@@ -570,6 +598,7 @@ def onboard_candidate(device, instance, *, ned_id=None, admin_state="unlocked", 
     # is down (and when there is no primary at all, ``address`` already IS the OOB above).
     request_body = {
         "nso_instance": instance.adapter_instance_id,
+        "netbox_device_id": device.pk,
         "device_name": nso_name,
         "address": address,
         "ned_id": chosen_ned,
@@ -596,6 +625,8 @@ def onboard_candidate(device, instance, *, ned_id=None, admin_state="unlocked", 
                 nso_name,
                 request_body,
             )
+            if active_conflict is not None and active_conflict.get("reason") == "retirement_pending":
+                return _provision_conflict(result, message=RETIREMENT_PENDING_MESSAGE, detail=active_conflict)
             if active_conflict is not None:
                 return _provision_conflict(
                     result,
@@ -695,9 +726,9 @@ def manage_existing(device, instance, nso_device_name) -> dict:
     """Bring an already-in-NSO device under plugin management (no provisioning).
 
     For a device that exists in BOTH NSO and NetBox but has no NSODeviceManagement
-    record ("external"): just create the management row. Its post_save signal
-    registers the device with the adapter + pushes scope + sync-notify — there is
-    nothing to provision because the NSO node already exists.
+    record ("external"): just create the management row. A new row owes its adapter
+    link, which binds the device, replaces its control state and admits a sync:
+    there is nothing to provision because the NSO node already exists.
 
     Returns ``{"ok", "error", "managed"}``.
     """

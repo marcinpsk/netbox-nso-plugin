@@ -358,6 +358,21 @@ class NSOInstance(NetBoxModel):
         """Return the default NSO instance, or None if none exists."""
         return cls.objects.filter(is_default=True).first()
 
+    def clean(self):
+        """Refuse an adapter instance id change while a management row references the instance."""
+        super().clean()
+        if self.pk is None:
+            return
+        stored = NSOInstance.objects.filter(pk=self.pk).values_list("adapter_instance_id", flat=True).first()
+        if stored is not None and stored != self.adapter_instance_id and self.managed_devices.exists():
+            raise ValidationError(
+                {
+                    "adapter_instance_id": (
+                        "Managed devices use this instance. Move them to a corrected instance before you change it."
+                    )
+                }
+            )
+
     def save(self, *args, **kwargs):
         """Keep exactly one default instance.
 
@@ -432,6 +447,17 @@ class NSOPlatformNedMapping(NetBoxModel):
     def get_absolute_url(self):
         """Return the detail URL for this mapping."""
         return reverse("plugins:netbox_nso_plugin:nsoplatformnedmapping", args=[self.pk])
+
+
+#: Link work is owed for a management row (``NSODeviceManagement.link_owed``).
+LINK_OWED = models.Q(onboard_status="", link_served__lt=models.F("link_requested"))
+#: Intent may reach the adapter for a management row (``NSODeviceManagement.link_ready``).
+LINK_READY = models.Q(
+    adapter_device_id__isnull=False,
+    link_served=models.F("link_requested"),
+    source_rekey_pending=False,
+    onboard_status="",
+)
 
 
 class NSODeviceManagement(NetBoxModel):
@@ -541,20 +567,25 @@ class NSODeviceManagement(NetBoxModel):
         blank=True,
         default="",
         help_text=(
-            "Set when the last attempt to link/sync this managed device to the nso-adapter "
-            "(onboard → scope → sync-notify) failed, so the row would otherwise look managed "
-            "while silently unlinked. Cleared once linking succeeds. Surfaced on the NSO tab."
+            "Set when the last adapter link attempt for this managed device failed or was refused. "
+            "Cleared once a link is recorded. Surfaced on the NSO tab."
         ),
     )
-    # When the link repair last TRIED this row, whether or not the repair worked. The
-    # repair is capped per run, so an unordered traversal lets a persistently failing head
-    # hold the cap on every run and starve a repairable tail row; ordering the broken list
-    # least-recently-attempted first bounds every broken row at ceil(B / C) ticks.
+    # When a link attempt last claimed this row: the rotation clock of the periodic link pass.
     adapter_link_attempted_at = models.DateTimeField(null=True, blank=True)
-    # Each adapter link callback takes the next number, and records its outcome only when no attempt that
-    # started later has recorded one. adapter_link_outcome_attempt is the number of the recorded outcome.
-    adapter_link_attempt = models.PositiveIntegerField(default=0)
-    adapter_link_outcome_attempt = models.PositiveIntegerField(default=0)
+    # #1930: link work is owed while link_served < link_requested (a trigger bumps the request).
+    link_requested = models.BigIntegerField(default=1)
+    link_served = models.BigIntegerField(default=0)
+    link_claim_token = models.CharField(max_length=32, blank=True, default="")
+    link_claimed_at = models.DateTimeField(null=True, blank=True)
+    link_target = models.JSONField(null=True, blank=True)
+    link_retry_at = models.DateTimeField(null=True, blank=True)
+    # The adapter's control_link_seq from the last recorded link: every intent delivery carries it.
+    link_control_seq = models.BigIntegerField(default=0)
+    # The NSO identity that the last recorded link confirmed.
+    link_bound = models.JSONField(null=True, blank=True)
+    # The provision attempt that created this row; its key can hold the NetBox device before the first bind.
+    provision_attempt_id = models.UUIDField(null=True, blank=True)
     # ── READSEM S4 (D5): adopted store incarnation + durable reset markers ──────
     # The adapter store mints an (incarnation UUID, born) pair on every DB rebuild;
     # the gated reconcile ADOPTS the newest born (resetting per-family read state),
@@ -672,15 +703,37 @@ class NSODeviceManagement(NetBoxModel):
         verbose_name = "NSO Device Management"
         verbose_name_plural = "NSO Device Management"
         permissions = [(ACKNOWLEDGE_SETTLEMENT_ISSUE, "Acknowledge a settlement issue as outcome unknown")]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(link_served__gte=0, link_served__lte=models.F("link_requested")),
+                name="nso_link_served_within_requested",
+            ),
+        ]
 
     # Columns a save that does not name them must never carry — see save().
     _PUSH_RECORD_FIELDS = (
         "intent_push_errors",
         "intent_push_attempts",
-        "adapter_link_attempt",
-        "adapter_link_outcome_attempt",
-        # Written with its outcome number, so that the two cannot disagree.
+    )
+    # The adapter mapping a link records: named writes only (link runner, restore, read gate).
+    _LINK_MAPPING_FIELDS = (
+        "adapter_device_id",
+        "adapter_source_epoch",
+        "source_epoch_aware",
+        "reset_pending_source_epoch",
+    )
+    # The link's own bookkeeping: it changes without any operator input.
+    _LINK_RECORD_FIELDS = (
         "adapter_link_error",
+        "link_requested",
+        "link_served",
+        "link_claim_token",
+        "link_claimed_at",
+        "link_target",
+        "link_retry_at",
+        "link_control_seq",
+        "link_bound",
+        "provision_attempt_id",
     )
     # The settlement cursor, its epoch, the stall triple and the link-repair clock. All are
     # written by a sweep through ``.update()`` while it holds this row's lock, and all lose
@@ -699,7 +752,13 @@ class NSODeviceManagement(NetBoxModel):
         "adapter_link_attempted_at",
     )
     # One authority for the refresh, so a column protected in one group cannot be missed.
-    _STALE_SAVE_PROTECTED_FIELDS = _PUSH_RECORD_FIELDS + _SETTLEMENT_RECORD_FIELDS + ("source_rekey_pending",)
+    _STALE_SAVE_PROTECTED_FIELDS = (
+        _PUSH_RECORD_FIELDS
+        + _SETTLEMENT_RECORD_FIELDS
+        + _LINK_MAPPING_FIELDS
+        + _LINK_RECORD_FIELDS
+        + ("source_rekey_pending",)
+    )
 
     def __str__(self):
         return f"{self.device} → {self.nso_instance.name}/{self.nso_device_name}"
@@ -708,9 +767,8 @@ class NSODeviceManagement(NetBoxModel):
         """Keep a full save from rewinding the row's durable records.
 
         A full ``save()`` rewrites every column from whatever this instance held when it
-        was loaded, and several sweeps load a row, make an adapter call, and only then
-        save it (``sync_cache.reconcile_device_links``). Anything recorded in that gap
-        would be erased — and for these columns erasure is not the worst of it, because
+        was loaded, and an edit form loads a row long before it saves it. Anything recorded
+        in that gap would be erased, and for these columns erasure is not the worst of it, because
         each one is a high-water mark whose whole job is to move in one direction.
         Rewinding ``intent_push_attempts`` lets a late failure resurrect over a newer
         success; rewinding the settlement cursor re-consumes results that already
@@ -765,6 +823,42 @@ class NSODeviceManagement(NetBoxModel):
     def get_absolute_url(self):
         """Return the detail URL for this management record."""
         return reverse("plugins:netbox_nso_plugin:nsodevicemanagement", args=[self.pk])
+
+    def clean(self):
+        """Refuse a device or source edit while a provision owns the row."""
+        super().clean()
+        if self.pk is None:
+            return
+        stored = NSODeviceManagement.objects.filter(pk=self.pk).first()
+        if stored is None:
+            return
+        identity = ("device_id", "nso_instance_id", "nso_device_name")
+        if all(getattr(stored, name) == getattr(self, name) for name in identity):
+            return
+        if stored.onboard_status == "provision_failed":
+            raise ValidationError(
+                "The provision of this device failed. Delete this record and provision the device again."
+            )
+        open_attempt = NSOProvisionTombstone.objects.filter(state="open", netbox_device_id=stored.device_id).exists()
+        if stored.onboard_status or open_attempt:
+            raise ValidationError(
+                "A provision is in progress for this device. Change its device or source after it ends."
+            )
+
+    @property
+    def link_owed(self) -> bool:
+        """Report whether link work is owed: the same predicate as :data:`LINK_OWED`."""
+        return self.onboard_status == "" and self.link_served < self.link_requested
+
+    @property
+    def link_ready(self) -> bool:
+        """Report whether intent may reach the adapter: the same predicate as :data:`LINK_READY`."""
+        return (
+            self.adapter_device_id is not None
+            and self.link_served == self.link_requested
+            and not self.source_rekey_pending
+            and self.onboard_status == ""
+        )
 
     @property
     def managed_attributes(self):
@@ -3275,6 +3369,8 @@ class NSOProvisionTombstone(models.Model):
 
     provision_attempt_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     attempt_sequence = models.PositiveBigIntegerField(default=0, editable=False)
+    # The attempt's nso_link_seq value: allocated with the attempt and resent on every retry.
+    link_seq = models.BigIntegerField(null=True, blank=True, editable=False)
     netbox_device_id = models.PositiveBigIntegerField(db_index=True)
     nso_instance = models.CharField(max_length=255)
     nso_device_name = models.CharField(max_length=255)
@@ -3319,6 +3415,36 @@ class NSOProvisionTombstone(models.Model):
 
     def __str__(self):
         return f"{self.provision_attempt_id} {self.nso_instance}/{self.nso_device_name} [{self.state}]"
+
+
+class NSOLinkRetirement(models.Model):
+    """One durable retirement of the adapter device of a NetBox device (#1930).
+
+    A database trigger writes one when a management row moves to another device or is
+    deleted. The orphan pass writes one for an adapter device that no management row owns.
+    ``link_seq`` is allocated when the row is written and resent on every retry.
+    """
+
+    management_key = models.BigIntegerField(null=True, blank=True, db_index=True)
+    netbox_device_id = models.BigIntegerField(db_index=True)
+    expected_keys = models.JSONField()
+    link_seq = models.BigIntegerField(unique=True)
+    nso_instance = models.CharField(max_length=255, blank=True, default="")
+    nso_device_name = models.CharField(max_length=255, blank=True, default="")
+    claim_token = models.CharField(max_length=32, blank=True, default="")
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    retry_at = models.DateTimeField(null=True, blank=True)
+    attempted_at = models.DateTimeField(null=True, blank=True)
+    last_error = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(db_default=Now())
+
+    class Meta:
+        ordering = ["link_seq"]
+        verbose_name = "NSO Link Retirement"
+        verbose_name_plural = "NSO Link Retirements"
+
+    def __str__(self):
+        return f"retirement {self.pk} of NetBox device {self.netbox_device_id}"
 
 
 class NSOIntentOutboxEntry(models.Model):
@@ -3387,6 +3513,8 @@ class NSOIntentOutboxState(models.Model):
     claim_deletions = models.JSONField(default=list, blank=True)
     claim_flags = models.JSONField(default=dict, blank=True)
     claim_revision = models.BigIntegerField(null=True, blank=True)
+    # The link control sequence the claim was formed under: replayed unchanged on takeover.
+    claim_link_control_seq = models.BigIntegerField(null=True, blank=True)
     # Not the receipt's digest: that one is over the wire body, and is derived from
     # ``claim_payload`` when a restore needs it. This also carries the mode, the authority
     # and the legacy flag, which no body carries, and is what an unchanged claim drops against.

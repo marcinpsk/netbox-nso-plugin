@@ -89,7 +89,7 @@ def _capture(device_id: int, scope: str, force: bool):
     """Read one content revision and snapshot under the direct drain's lock order."""
     from . import drain
     from .durable_capture import capture_direct
-    from .models import NSODeviceManagement, NSOIntentRevision, NSOSwitchingRootDeletion
+    from .models import LINK_READY, NSODeviceManagement, NSOIntentRevision, NSOSwitchingRootDeletion
 
     state = drain._lock_state(device_id, scope)
     state.last_drain_attempted_at = drain._db_now()
@@ -97,10 +97,11 @@ def _capture(device_id: int, scope: str, force: bool):
     management = (
         NSODeviceManagement.objects.select_for_update(of=("self",))
         .order_by()
-        .filter(device_id=device_id, adapter_device_id__isnull=False)
+        .filter(LINK_READY, device_id=device_id)
         .first()
     )
     if management is None:
+        # Unmanaged, or its link is owed or fenced: the preparation waits for a served link (#1930).
         return drain.PARKED, None
     rows = list(drain._unconsumed(device_id, scope).select_for_update().order_by("id"))
     if not rows and not force:
