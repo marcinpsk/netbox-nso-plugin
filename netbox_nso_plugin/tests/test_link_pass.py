@@ -331,6 +331,95 @@ class TestDivergence(_PassCase):
             self.assertIsNone(_serving_adapter_device(mgmt, None))
         self.assertLess(time.monotonic() - started, 5)
 
+    def test_a_dashboard_row_moved_during_the_render_keeps_the_device_it_was_listed_for(self):
+        """The reload after a rejected request takes the link state, not the moved row's device."""
+        from netbox_nso_plugin.sync_cache import refresh_sync_caches
+
+        dashboard = [self._served_read()]
+        listed_device = dashboard[0].device_id
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(device_id=make_device("div", 9).pk)
+        refresh_sync_caches(dashboard, snapshot=(dashboard, {}, {}))
+        self.assertEqual(dashboard[0].device_id, listed_device)
+        self.assertTrue(dashboard[0].link_owed)
+
+    def hold_lock(self, statement_or_rows, seconds=15):
+        """Hold a lock in another connection until cleanup; *statement_or_rows* is SQL or a queryset."""
+        locked, release = threading.Event(), threading.Event()
+
+        def hold():
+            try:
+                with transaction.atomic():
+                    if isinstance(statement_or_rows, str):
+                        with connection.cursor() as cursor:
+                            cursor.execute(statement_or_rows)
+                    else:
+                        list(statement_or_rows.select_for_update())
+                    locked.set()
+                    release.wait(seconds)
+            finally:
+                connection.close()
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.addCleanup(holder.join, seconds + 5)
+        self.addCleanup(release.set)
+        self.assertTrue(locked.wait(10))
+        return release
+
+    def test_a_locked_divergent_row_uses_little_of_the_pass_budget(self):
+        """Inside the job's 30 s lock bound, the pass still skips a locked divergent row after a short wait."""
+        from netbox_nso_plugin import jobs
+
+        rows = [self._served_read()]
+        self.hold_lock(NSODeviceManagement.objects.filter(pk=self.row.pk))
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT set_config('lock_timeout', %s, false)", [jobs.SYSTEM_JOB_LOCK_TIMEOUT])
+        self.addCleanup(lambda: connection.cursor().execute("RESET lock_timeout"))
+        started = time.monotonic()
+        with jobs.lock_waits_until(time.monotonic() + 60), self.assertLogs("netbox_nso_plugin.jobs", "WARNING"):
+            result = link_runner.drain_link_requests((rows, None, {}), deadline=deadline(), rotation={})
+        self.assertLess(time.monotonic() - started, 8)
+        self.assertEqual(result.requested, 0)
+
+    def test_a_table_lock_queued_behind_the_request_does_not_hold_its_reload(self):
+        """An ACCESS EXCLUSIVE lock that queues behind the request's transaction cannot hold the row reload."""
+        queued = threading.Event()
+        release = threading.Event()
+        table = NSODeviceManagement._meta.db_table
+
+        def take_the_table():
+            try:
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE")
+                    release.wait(15)
+            finally:
+                connection.close()
+
+        holder = threading.Thread(target=take_the_table, daemon=True)
+        self.addCleanup(holder.join, 20)
+        self.addCleanup(release.set)
+
+        def queue_after_the_update(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            if sql.lstrip().upper().startswith("UPDATE") and table in sql and not holder.is_alive():
+                holder.start()
+                deadline_at = time.monotonic() + 10
+                while time.monotonic() < deadline_at and not queued.is_set():
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT 1 FROM pg_locks WHERE NOT granted AND relation = %s::regclass", [table])
+                        if cursor.fetchone():
+                            queued.set()
+                    time.sleep(0.05)
+            return result
+
+        mgmt = self._served_read()
+        started = time.monotonic()
+        with connection.execute_wrapper(queue_after_the_update):
+            self.assertTrue(link_runner.request_divergent_link(mgmt))
+        self.assertTrue(queued.is_set(), "the table lock never queued behind the request")
+        self.assertLess(time.monotonic() - started, 8)
+        self.assertTrue(mgmt.link_owed)
+
     def test_a_render_does_not_wait_for_a_held_row_lock(self):
         """A page render skips its link request while another transaction holds the row."""
         from netbox_nso_plugin.views import _serving_adapter_device
