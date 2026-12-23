@@ -176,7 +176,7 @@ def _defer_expired_audit(selected, deferred, *, pre_capture):
 def _default_scope_batch_cap() -> int:
     """Admit the whole registry, which is the most any audit can legitimately request.
 
-    A pre-capture audit (operator Apply, drain, deliver, baseline cutover) requests every
+    A pre-capture audit (operator Apply, drain, baseline cutover) requests every
     delivery key, so a default below the registry size would fail those gates closed the
     day a key is added.
     """

@@ -191,9 +191,10 @@ class TestRendererAuditRepair(_CascadeFlushMixin, IntentPushResetMixin, Transact
         from netbox_routing.models import RouteMap
 
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSORoutePolicyState
         from netbox_nso_plugin.renderer_audit import RendererAuditRepairFailed
+
+        from ._outbox_case import deliver_now
 
         route_map = RouteMap.objects.create(name="renderer-audit-wrong-family")
         state = acquire_overlay(
@@ -208,7 +209,7 @@ class TestRendererAuditRepair(_CascadeFlushMixin, IntentPushResetMixin, Transact
         NSORoutePolicyState.objects.filter(pk=state.pk).update(family="prefix_list")
 
         with self.assertRaises(AdapterError) as error:
-            deliver("route_policy", self.device.pk, self.management.adapter_device_id)
+            deliver_now("route_policy", self.device.pk, self.management.adapter_device_id)
 
         self.assertEqual(error.exception.code, "renderer_audit_failed")
         self.assertIsInstance(error.exception.__cause__, RendererAuditRepairFailed)

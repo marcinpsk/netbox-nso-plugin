@@ -802,3 +802,44 @@ def short_lock_timeout(test_case, timeout="2s"):
             cursor.execute("SELECT set_config('lock_timeout', %s, false)", [original])
 
     test_case.addCleanup(reset)
+
+
+def deliver_now(key: str, device_id, adapter_device_id):
+    """Render one key and send it at once, for tests of the render and send path.
+
+    Production sends only through the claim drain. This helper skips the outbox claim and its push
+    sequence, so it never reaches a real adapter. A direct key goes through switching preparation.
+    """
+    from netbox_nso_plugin import adapter_client, delivery, drain
+    from netbox_nso_plugin.models import LINK_READY, NSODeviceManagement
+    from netbox_nso_plugin.renderer_audit import (
+        RendererAuditBudgetExceeded,
+        RendererAuditRepairFailed,
+        audit_renderer_scopes,
+    )
+
+    deadline_at = drain._send_clock() + drain.SEND_DEADLINE.total_seconds()
+    if key in delivery.direct_keys():
+        response = drain.push_now(device_id, key, force=True, deadline_at=deadline_at)
+        if response is None:
+            raise adapter_client.AdapterError("Switching preparation failed.", code="preparation_failed")
+        return response
+    try:
+        audit_renderer_scopes(
+            device_id,
+            (key,),
+            trigger="tests.deliver_now",
+            pre_capture=True,
+            deadline=time.monotonic() + drain.SEND_DEADLINE.total_seconds(),
+        )
+    except (RendererAuditBudgetExceeded, RendererAuditRepairFailed) as exc:
+        raise adapter_client.AdapterError("Renderer audit failed.", code="renderer_audit_failed") from exc
+    control = (
+        NSODeviceManagement.objects.filter(LINK_READY, device_id=device_id, adapter_device_id=adapter_device_id)
+        .values_list("link_control_seq", flat=True)
+        .first()
+    )
+    if control is None:
+        raise adapter_client.AdapterError("The adapter link of this device is not recorded.", code="link_not_ready")
+    rendered = delivery.render(key, device_id, adapter_device_id)
+    return delivery.send(rendered, rendered.payload, link_control_seq=control, deadline_at=deadline_at)

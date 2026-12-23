@@ -244,12 +244,14 @@ class TestTheSendCarriesItsOwnDeadline(_DripCase):
         from netbox_nso_plugin import delivery, drain
         from netbox_nso_plugin.models import NSODeviceManagement
 
+        from ._outbox_case import deliver_now
+
         own_vlan(self.mgmt, 881, self.tag)
         errors: list[BaseException] = []
 
         def deliver():
             try:
-                delivery.deliver("vlan", self.device.pk, self.adapter_device_id)
+                deliver_now("vlan", self.device.pk, self.adapter_device_id)
             except BaseException as exc:  # noqa: BLE001 (reported on the test thread)
                 errors.append(exc)
 

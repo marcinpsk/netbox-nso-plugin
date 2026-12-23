@@ -79,10 +79,10 @@ def _push(device_id, adapter_device_id):
     #1503 Appendix O the claim is what decides a failed send's fate, so nothing under the
     send swallows it any more.
     """
-    from netbox_nso_plugin.delivery import deliver
+    from ._outbox_case import deliver_now
 
     try:
-        return deliver("static_route", device_id, adapter_device_id)
+        return deliver_now("static_route", device_id, adapter_device_id)
     except Exception:  # noqa: BLE001 — the pin is the RECORD, not who isolates the failure
         return None
 

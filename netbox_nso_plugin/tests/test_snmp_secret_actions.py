@@ -686,9 +686,10 @@ class TestDeletePropagation(_SecretBase):
 
 class TestV3PushDerivation(_SecretBase):
     def test_push_derives_auth_priv_refs_and_includes_v3_hosts(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOSnmpHostState, NSOSnmpV3UserState
         from netbox_nso_plugin.signals import reset_intent_push_state
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt(adapter_device_id=4203)
         user = acquire_overlay(
@@ -723,7 +724,7 @@ class TestV3PushDerivation(_SecretBase):
         self.assertIsNotNone(user.accepted_at)
         reset_intent_push_state()
         with patch("netbox_nso_plugin.adapter_client.put_snmp_intent") as mock_put:
-            deliver("snmp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("snmp", self.device.pk, mgmt.adapter_device_id)
         mock_put.assert_called_once()
         self.assertEqual(mock_put.call_args.args[0], mgmt.adapter_device_id)
         _, communities, v3_users, hosts, _ = mock_put.call_args[0]

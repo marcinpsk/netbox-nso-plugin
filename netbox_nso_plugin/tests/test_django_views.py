@@ -4154,7 +4154,7 @@ class TestInterfaceIntentDelivery(ViewTestBase):
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_pushes_accepted_states(self, mock_session_cls, mock_cfg):
         """The interface render carries every accepted state (#1503 Appendix O: rendered, then sent)."""
-        from netbox_nso_plugin.delivery import deliver
+        from ._outbox_case import deliver_now
 
         content_bulk_update(self.iface_state, status="accepted")
         self.addCleanup(content_bulk_update, self.iface_state, status="changed")
@@ -4171,7 +4171,7 @@ class TestInterfaceIntentDelivery(ViewTestBase):
         session = make_session(response=make_response(200, json_data={}))
         mock_session_cls.return_value = session
 
-        deliver("interface", self.device.pk, mgmt.adapter_device_id)
+        deliver_now("interface", self.device.pk, mgmt.adapter_device_id)
         session.request.assert_called_once()
         sent = session.request.call_args.kwargs["json"]["attributes"]
         assert sent == [
@@ -4187,7 +4187,7 @@ class TestInterfaceIntentDelivery(ViewTestBase):
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_pushes_enabled_attribute(self, mock_session_cls, mock_cfg):
         """The interface render includes 'enabled' attribute states."""
-        from netbox_nso_plugin.delivery import deliver
+        from ._outbox_case import deliver_now
 
         NSODeviceManagement.objects.filter(pk=self.mgmt.pk).update(manage_enabled=True)
         # Create an 'enabled' interface state in accepted status
@@ -4216,7 +4216,7 @@ class TestInterfaceIntentDelivery(ViewTestBase):
         session = make_session(response=make_response(200, json_data={}))
         mock_session_cls.return_value = session
 
-        deliver("interface", self.device.pk, mgmt.adapter_device_id)
+        deliver_now("interface", self.device.pk, mgmt.adapter_device_id)
         session.request.assert_called_once()
         sent = session.request.call_args.kwargs["json"]["attributes"]
         assert sent == [
@@ -4234,7 +4234,7 @@ class TestInterfaceIntentDelivery(ViewTestBase):
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_skips_unknown_attribute(self, mock_session_cls, mock_cfg):
         """The interface render skips accepted states with an unknown attribute."""
-        from netbox_nso_plugin.delivery import deliver
+        from ._outbox_case import deliver_now
 
         content_bulk_update(self.iface_state, status="accepted")
         self.addCleanup(content_bulk_update, self.iface_state, status="changed")
@@ -4263,7 +4263,7 @@ class TestInterfaceIntentDelivery(ViewTestBase):
         session = make_session(response=make_response(200, json_data={}))
         mock_session_cls.return_value = session
 
-        deliver("interface", self.device.pk, mgmt.adapter_device_id)
+        deliver_now("interface", self.device.pk, mgmt.adapter_device_id)
         session.request.assert_called_once()
         sent = session.request.call_args.kwargs["json"]["attributes"]
         assert sent == [

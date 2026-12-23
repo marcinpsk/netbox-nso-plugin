@@ -332,8 +332,9 @@ class TestSnmpUnpushableRowsAreRefusedNotDowngraded(_SnmpBase):
     def test_an_already_owned_v3_user_missing_protocols_is_never_pushed_degraded(self):
         """Reconciliation preserves ownership so missing protocols block delivery."""
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.template_content import _reconcile_snmp_config
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         user = self._v3_user(mgmt, username="user-placeholder", status="accepted")
@@ -355,7 +356,7 @@ class TestSnmpUnpushableRowsAreRefusedNotDowngraded(_SnmpBase):
 
         with patch("netbox_nso_plugin.adapter_client.put_snmp_intent") as mock_put:
             with self.assertRaisesRegex(AdapterError, "SNMP snapshot is blocked") as raised:
-                deliver("snmp", mgmt.device_id, mgmt.adapter_device_id)
+                deliver_now("snmp", mgmt.device_id, mgmt.adapter_device_id)
 
         assert raised.exception.code == "validation_error"
         assert "no auth protocol is set" in str(raised.exception)
@@ -367,9 +368,10 @@ class TestSnmpUnpushableRowsAreRefusedNotDowngraded(_SnmpBase):
 
     def test_clearing_owned_user_vault_reference_blocks_delivery_after_reconciliation(self):
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.forms import NSOSnmpV3UserStateForm
         from netbox_nso_plugin.template_content import _reconcile_snmp_config
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         user = self._v3_user(
@@ -402,7 +404,7 @@ class TestSnmpUnpushableRowsAreRefusedNotDowngraded(_SnmpBase):
 
         with patch("netbox_nso_plugin.adapter_client.put_snmp_intent") as mock_put:
             with self.assertRaisesRegex(AdapterError, "SNMP snapshot is blocked") as raised:
-                deliver("snmp", mgmt.device_id, mgmt.adapter_device_id)
+                deliver_now("snmp", mgmt.device_id, mgmt.adapter_device_id)
 
         assert raised.exception.code == "validation_error"
         mock_put.assert_not_called()
@@ -413,21 +415,23 @@ class TestSnmpUnpushableRowsAreRefusedNotDowngraded(_SnmpBase):
 
     def test_an_owned_community_without_a_vault_reference_blocks_the_snapshot(self):
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         self._community(mgmt, status="accepted", vault_ref="")
 
         with patch("netbox_nso_plugin.adapter_client.put_snmp_intent") as mock_put:
             with self.assertRaisesRegex(AdapterError, "SNMP snapshot is blocked") as raised:
-                deliver("snmp", mgmt.device_id, mgmt.adapter_device_id)
+                deliver_now("snmp", mgmt.device_id, mgmt.adapter_device_id)
 
         assert raised.exception.code == "validation_error"
         mock_put.assert_not_called()
 
     def test_an_owned_v3_user_without_a_vault_reference_blocks_the_snapshot(self):
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         self._v3_user(
@@ -443,7 +447,7 @@ class TestSnmpUnpushableRowsAreRefusedNotDowngraded(_SnmpBase):
             self.assertLogs("netbox_nso_plugin.signals", level="WARNING") as logs,
         ):
             with self.assertRaisesRegex(AdapterError, "SNMP snapshot is blocked") as raised:
-                deliver("snmp", mgmt.device_id, mgmt.adapter_device_id)
+                deliver_now("snmp", mgmt.device_id, mgmt.adapter_device_id)
 
         self.assertEqual(raised.exception.code, "validation_error")
         self.assertNotIn("this owned SNMP row has no Vault reference", str(raised.exception))
@@ -453,14 +457,15 @@ class TestSnmpUnpushableRowsAreRefusedNotDowngraded(_SnmpBase):
     def test_an_owned_v3_user_missing_its_protocols_blocks_the_snapshot(self):
         """Missing protocols block the full snapshot even before reconciliation."""
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         user = self._v3_user(mgmt, status="accepted")  # Vault ref present, protocols never declared
 
         with patch("netbox_nso_plugin.adapter_client.put_snmp_intent") as mock_put:
             with self.assertRaisesRegex(AdapterError, "SNMP snapshot is blocked") as raised:
-                deliver("snmp", mgmt.device_id, mgmt.adapter_device_id)
+                deliver_now("snmp", mgmt.device_id, mgmt.adapter_device_id)
 
         assert raised.exception.code == "validation_error"
         assert str(user) in str(raised.exception), "the refusal must name the blocked row"
@@ -473,14 +478,15 @@ class TestSnmpUnpushableRowsAreRefusedNotDowngraded(_SnmpBase):
         """The host blocker alone has to refuse the snapshot: with no blocked v3 user row,
         nothing else stops the reduced payload from being delivered."""
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         host = self._host(mgmt, status="accepted")  # a v3 host that carries no security user name
 
         with patch("netbox_nso_plugin.adapter_client.put_snmp_intent") as mock_put:
             with self.assertRaisesRegex(AdapterError, "SNMP snapshot is blocked") as raised:
-                deliver("snmp", mgmt.device_id, mgmt.adapter_device_id)
+                deliver_now("snmp", mgmt.device_id, mgmt.adapter_device_id)
 
         assert raised.exception.code == "validation_error"
         assert str(host) in str(raised.exception), "the refusal must name the blocked row"

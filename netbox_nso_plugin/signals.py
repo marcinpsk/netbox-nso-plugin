@@ -551,8 +551,7 @@ def _push_changed(key, payload, do_push, on_response=None):
     no claim and no ``X-Push-Seq``, and it swallowed the failure of a push that had already
     published ownership, leaving nothing durable for the tick to carry. Reaching this
     outside a render is therefore a programming error and says so, rather than delivering
-    intent by a route the protocol cannot see. :func:`delivery.deliver` is the supported way
-    to render and send a key on the spot.
+    intent by a route the protocol cannot see.
 
     The name is history: change detection used to live here, against a process-global digest
     of the last body this worker sent. Appendix O deleted that too, because a stale worker's
@@ -571,9 +570,8 @@ def _send_rendered(rendered, body):
     """Send one rendered body: the attempt mark, the call, the outcome record, the side effect.
 
     The claim drain reaches this through :func:`drain.send_claim`, which calls
-    :func:`delivery.send`. Direct delivery reaches this through :func:`delivery.deliver`,
-    which also calls :func:`delivery.send`. It raises on a failed call so each caller can
-    tell a failure from a success.
+    :func:`delivery.send`. It raises on a failed call so each caller can tell a failure from
+    a success.
     """
     device_id, scope = rendered.key
     attempt = _allocate_push_attempt(device_id, scope)
