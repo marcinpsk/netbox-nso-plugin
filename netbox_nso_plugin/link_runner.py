@@ -269,7 +269,8 @@ def _write(management, **values) -> None:
 def request_link(management_pk: int) -> int | None:
     """Make link work owed for one row and return its new request number, or None when the row is gone.
 
-    The only way to ask for link work apart from the demand trigger.
+    The unconditional way to ask for link work apart from the demand trigger; it also clears a
+    backoff. :func:`request_divergent_link` is the conditional way.
     """
     from .models import NSODeviceManagement
 
@@ -281,6 +282,36 @@ def request_link(management_pk: int) -> int | None:
         if not updated:
             return None
         return NSODeviceManagement.objects.filter(pk=management_pk).values_list("link_requested", flat=True).get()
+
+
+def request_divergent_link(management) -> bool:
+    """Request a link for a served row whose adapter device diverged, only while the row is as *management* read it.
+
+    The automatic request of a page render or the periodic pass. A row that changed after that read
+    (newer demand, a claim, a refusal and its backoff) keeps its state: the request reads a snapshot
+    and must not clear a newer backoff. A locked row raises the lock-wait error at once (NOWAIT), so a
+    page render never waits for a row lock. On success, *management* shows the new request.
+    """
+    from .models import NSODeviceManagement
+
+    with transaction.atomic():
+        observed = (
+            NSODeviceManagement.objects.select_for_update(nowait=True)
+            .filter(
+                pk=management.pk,
+                onboard_status="",
+                link_claim_token="",
+                link_requested=management.link_requested,
+                link_served=F("link_requested"),
+            )
+            .values_list("pk", flat=True)
+            .first()
+        )
+        if observed is None:
+            return False
+        NSODeviceManagement.objects.filter(pk=management.pk).update(link_requested=F("link_requested") + 1)
+    management.link_requested += 1
+    return True
 
 
 def link_state(management) -> LinkStatus:
@@ -961,8 +992,7 @@ def _request_divergent(devices_by_owner: dict, *, deadline: float) -> int:
             logger.info("Link pass stopped its divergence check at its deadline")
             break
         with skipped_on_lock_timeout(f"Link pass skipped management row {row.pk}"):
-            if request_link(row.pk) is not None:
-                requested += 1
+            requested += int(request_divergent_link(row))
     return requested
 
 

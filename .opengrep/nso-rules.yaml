@@ -1467,6 +1467,31 @@ rules:
       include: ["netbox_nso_plugin/**/*.py"]
       exclude: ["**/tests/**", "netbox_nso_plugin/link_runner.py"]
 
+  - id: nso-divergence-link-request-unconditional
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A divergence check reads a snapshot of the row. Request its link with link_runner.request_divergent_link,
+      which keeps a newer request and its backoff, not with request_link (#1930).
+    patterns:
+      - pattern-either:
+          - pattern: request_link(...)
+          - pattern: $C.request_link(...)
+      - pattern-either:
+          - pattern-inside: |
+              def $F(...):
+                  ...
+                  <... current_adapter_device(...) ...>
+                  ...
+          - pattern-inside: |
+              def $F(...):
+                  ...
+                  <... $M.current_adapter_device(...) ...>
+                  ...
+    paths:
+      include: ["netbox_nso_plugin/**/*.py"]
+      exclude: ["**/tests/**"]
+
   - id: nso-bare-device-delete-outside-provision
     languages: [python]
     severity: ERROR

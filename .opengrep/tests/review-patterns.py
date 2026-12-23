@@ -4138,6 +4138,27 @@ def link_request_direct_bump(row, rows):
     link_runner.request_link(row.pk)
 
 
+def divergence_link_request(row, devices_by_owner):
+    if link_runner.current_adapter_device(row, devices_by_owner) is None:
+        # ruleid: nso-divergence-link-request-unconditional
+        link_runner.request_link(row.pk)
+        # ok: nso-divergence-link-request-unconditional
+        link_runner.request_divergent_link(row)
+
+
+def divergence_link_request_in_a_scan(rows, devices_by_owner):
+    for row in rows:
+        if current_adapter_device(row, devices_by_owner) is not None:
+            continue
+        # ruleid: nso-divergence-link-request-unconditional
+        request_link(row.pk)
+
+
+def explicit_link_retry(row):
+    # ok: nso-divergence-link-request-unconditional
+    link_runner.request_link(row.pk)
+
+
 def bare_device_delete(adapter_client, device_id):
     # ruleid: nso-bare-device-delete-outside-provision
     adapter_client.delete_provisioned_device(device_id)

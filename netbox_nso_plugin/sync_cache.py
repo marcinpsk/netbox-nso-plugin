@@ -193,7 +193,7 @@ def _refresh_row(mgmt, by_owner, *, request_divergent: bool) -> int:
     if adapter_device is not None:
         return int(bool(refresh_sync_cache(mgmt, adapter_device)))
     if request_divergent and not mgmt.link_owed and not mgmt.onboard_status and not mgmt.link_claim_token:
-        link_runner.request_link(mgmt.pk)
+        link_runner.request_divergent_link(mgmt)
     return 0
 
 

@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import datetime
+import threading
 import time
 from unittest.mock import patch
 
+from django.db import connection, transaction
 from django.test import TestCase, TransactionTestCase
 
 from netbox_nso_plugin import link_runner
@@ -78,18 +80,19 @@ class TestOwedRows(_PassCase):
         self.assertTrue(row.link_ready)
 
     def test_the_pass_stays_inside_its_deadline(self):
-        """AC9: a slow adapter cannot carry the pass past its share; later rows stay owed."""
+        """AC9: a request that outlives the pass deadline cannot carry the pass past it; every row stays owed."""
         rows = self.rows(4)
-
-        def slow(method, path, body):
-            time.sleep(0.6)
-
-        self.adapter.before_apply = slow
+        gate = Gate()
+        self.adapter.before_apply = gate
+        self.addCleanup(gate.release.set)
         started = time.monotonic()
         link_runner.drain_link_requests(None, deadline=time.monotonic() + 1, rotation={})
-        self.assertLess(time.monotonic() - started, 4)
+        elapsed = time.monotonic() - started
+        self.assertTrue(gate.entered.is_set(), "the pass sent no link request")
+        self.assertFalse(gate.release.is_set(), "the held request ended before the pass returned")
+        self.assertLess(elapsed, 4)
         owed = [row for row in rows if NSODeviceManagement.objects.get(pk=row.pk).link_owed]
-        self.assertGreaterEqual(len(owed), 2)
+        self.assertEqual(len(owed), len(rows))
 
     def test_a_proven_outage_skips_the_pass(self):
         [row] = self.rows(1)
@@ -147,6 +150,87 @@ class TestDivergence(_PassCase):
         run_link(self.row.pk, deadline=deadline())
         row.refresh_from_db()
         self.assertEqual((row.adapter_link_error, row.link_owed), ("", False))
+
+    def _served_read(self):
+        return NSODeviceManagement.objects.select_related("nso_instance").get(pk=self.row.pk)
+
+    def _refused_meanwhile(self):
+        """An edit and a refused link that commit after a caller read the served row."""
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(nso_device_name="div-taken")
+        self.adapter.refuse_next.append(
+            (409, {"error": {"code": "conflict", "message": "x", "detail": {"reason": "identity_claimed"}}})
+        )
+        self.assertEqual(run_link(self.row.pk, deadline=deadline()).result, LinkResult.REFUSED)
+        refused = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertIsNotNone(refused.link_retry_at)
+        return refused
+
+    def assert_unchanged(self, refused):
+        row = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertEqual((row.link_requested, row.link_retry_at), (refused.link_requested, refused.link_retry_at))
+
+    def test_a_render_shows_the_link_it_requested(self):
+        """The dashboard renders the rows it refreshed: a requested link shows as pending at once."""
+        from netbox_nso_plugin.sync_cache import refresh_sync_caches
+
+        rows = [self._served_read()]
+        refresh_sync_caches(rows, snapshot=(rows, {}, {}))
+        self.assertTrue(rows[0].link_owed)
+        self.assertEqual(rows[0].link_requested, NSODeviceManagement.objects.get(pk=self.row.pk).link_requested)
+
+    def test_a_stale_render_does_not_clear_a_newer_refusal(self):
+        """A render that read the served row before a refusal leaves the refusal's demand and backoff."""
+        from netbox_nso_plugin.sync_cache import refresh_sync_caches
+        from netbox_nso_plugin.views import _serving_adapter_device
+
+        dashboard, tab = [self._served_read()], self._served_read()
+        refused = self._refused_meanwhile()
+        refresh_sync_caches(dashboard, snapshot=(dashboard, {}, {}))
+        self.assertIsNone(_serving_adapter_device(tab, None))
+        self.assert_unchanged(refused)
+
+    def test_a_stale_divergence_scan_does_not_clear_a_newer_refusal(self):
+        """The periodic scan reads its rows first; a refusal that commits during the scan keeps its backoff."""
+        real = link_runner.current_adapter_device
+        refused = {}
+
+        def refusal_during_the_scan(management, devices_by_owner):
+            if not refused:
+                refused["row"] = self._refused_meanwhile()
+            return real(management, devices_by_owner)
+
+        with patch.object(link_runner, "current_adapter_device", side_effect=refusal_during_the_scan):
+            link_runner.drain_link_requests({}, deadline=deadline(), rotation={})
+        self.assert_unchanged(refused["row"])
+
+    def test_a_render_does_not_wait_for_a_held_row_lock(self):
+        """A page render skips its link request while another transaction holds the row."""
+        from netbox_nso_plugin.views import _serving_adapter_device
+
+        locked, release = threading.Event(), threading.Event()
+
+        def hold():
+            try:
+                with transaction.atomic():
+                    NSODeviceManagement.objects.select_for_update().get(pk=self.row.pk)
+                    locked.set()
+                    release.wait(15)
+            finally:
+                connection.close()
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.addCleanup(holder.join, 20)
+        self.addCleanup(release.set)
+        self.assertTrue(locked.wait(10))
+        mgmt = self._served_read()
+        started = time.monotonic()
+        with self.assertLogs("netbox_nso_plugin.jobs", "WARNING"):
+            self.assertIsNone(_serving_adapter_device(mgmt, None))
+        self.assertLess(time.monotonic() - started, 5)
+        release.set()
+        holder.join(20)
+        self.assertEqual(NSODeviceManagement.objects.get(pk=self.row.pk).link_requested, mgmt.link_requested)
 
     def test_the_first_adopted_incarnation_requests_no_link(self):
         """A first read at the epoch the link recorded adopts the store and runs; no second link."""
