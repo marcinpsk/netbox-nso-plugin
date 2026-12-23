@@ -19,6 +19,7 @@ from django.test import TransactionTestCase
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
 from ._candidate_render_case import ACCEPTED_AT
+from ._link_case import mark_link_served
 from ._outbox_case import (
     ReceiptAdapter,
     enqueue,
@@ -147,6 +148,7 @@ class TestTheBurstStillCoalesces(_DirectApplyCase):
             # Auto mode prepares the LAG snapshot after the writer commits.
             self.mgmt.auto_apply = True
             self.mgmt.save(update_fields=["auto_apply"])
+            mark_link_served(self.mgmt)
             lag = Interface.objects.create(device=self.device, name="Port-channel1", type="lag")
             bundle = NSOLACPBundleState(
                 management=self.mgmt,

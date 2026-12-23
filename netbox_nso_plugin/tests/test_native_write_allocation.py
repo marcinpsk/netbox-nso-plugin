@@ -30,6 +30,7 @@ from netbox_nso_plugin.models import (
 from netbox_nso_plugin.native_authorization import NativeWriteRefused, OwnedIntentRefused, authority_scope
 
 from ._authority_case import AdapterCase, FakeAdapter, operator
+from ._link_case import mark_link_served
 from ._outbox_case import make_managed, without_commit_drain
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 from .test_native_authorization import _system_scope
@@ -42,6 +43,8 @@ def _fixtures(case, *, p2p, link_role):
         NSODeviceManagement.objects.filter(pk__in=(case.management.pk, case.peer_management.pk)).update(
             manage_description=True
         )
+        mark_link_served(case.management)
+        mark_link_served(case.peer_management)
         case.interface = Interface.objects.create(device=case.device, name="Loopback1", type="virtual")
         case.second = Interface.objects.create(device=case.device, name="Loopback2", type="virtual")
         case.peer = Interface.objects.create(device=case.peer_device, name="Ethernet1", type="1000base-t")

@@ -27,6 +27,7 @@ from netbox_nso_plugin.adapter_client import _GENERATION_PAGE_LIMIT
 from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
 from ._adapter_http import make_evidence_envelope, make_generation_listing, make_response, make_session
+from ._link_case import mark_link_served
 from ._settlement_wire import generation_wire, job_wire
 
 User = get_user_model()
@@ -185,6 +186,7 @@ class BlockedRemovalTestBase(TestCase):
         cls.mgmt = NSODeviceManagement.objects.create(
             device=cls.device, nso_instance=nso_instance, nso_device_name="br-router-01", adapter_device_id=10
         )
+        mark_link_served(cls.mgmt, source_epoch=None)
 
     def setUp(self):
         super().setUp()

@@ -13,6 +13,7 @@ from netbox_nso_plugin.models import NSOInterfaceState
 
 from ._adapter_http import make_apply_preview, make_response
 from ._bgp_settlement import BGPSettlementHelpers
+from ._link_case import mark_link_served
 from ._manual_capture_case import post_apply
 from ._outbox_case import without_commit_drain
 from ._ownership_case import acquire_overlay
@@ -53,6 +54,7 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
             self.management.manage_interfaces = True
             self.management.manage_description = True
             self.management.save(update_fields=("manage_interfaces", "manage_description"))
+            mark_link_served(self.management)
             iface = Interface.objects.create(
                 device=self.device, name="Ethernet1", type="1000base-t", description="placeholder desired"
             )

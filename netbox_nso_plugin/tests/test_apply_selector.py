@@ -17,6 +17,7 @@ from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
 from ._adapter_http import make_apply_preflight, make_response
 from ._candidate_render_case import ACCEPTED_AT
+from ._link_case import mark_link_served
 from ._manual_capture_case import promote_preflighted_intent, store_apply_selection
 from ._outbox_case import (
     ReceiptAdapter,
@@ -2233,6 +2234,7 @@ class TestApplySelectorFlow(_CascadeFlushMixin, IntentPushResetMixin, Transactio
         with without_commit_drain(), transaction.atomic():
             self.mgmt.manage_description = True
             self.mgmt.save(update_fields=("manage_description",))
+            mark_link_served(self.mgmt)
             shared = self._create_interface(
                 device=self.device,
                 name="Port-Channel40",
