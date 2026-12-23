@@ -206,8 +206,8 @@ class NSOObjectJournalView(AuthorizedGenericView, ObjectJournalView):
 def _serving_adapter_device(mgmt, adapter_device):
     """Return *adapter_device* when it serves the row's link (a page render).
 
-    Otherwise request a link for a served row, reload the row so that the page shows the
-    pending link, and return None.
+    Otherwise request a link for a served row, so that the page shows the pending link, and
+    return None.
     """
     from . import link_runner
     from .jobs import skipped_on_lock_timeout
@@ -217,7 +217,6 @@ def _serving_adapter_device(mgmt, adapter_device):
     if current is None and not (mgmt.link_owed or mgmt.onboard_status or mgmt.link_claim_token):
         with skipped_on_lock_timeout(f"NSO tab skipped the link request of management row {mgmt.pk}"):
             link_runner.request_divergent_link(mgmt)
-        mgmt.refresh_from_db()
     return current
 
 

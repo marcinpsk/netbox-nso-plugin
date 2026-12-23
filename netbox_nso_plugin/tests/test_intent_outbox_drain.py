@@ -481,7 +481,7 @@ class TestTheTickDrainsTheTail(_DrainCase):
         self.edit(reused_mgmt)
         self.edit(missing_mgmt)
 
-        def link_pass(devices_by_owner, *, deadline, rotation):
+        def link_pass(snapshot, *, deadline, rotation):
             """Rebind both rows to new adapter devices, as a recorded link does."""
             mark_link_served(reused_mgmt, adapter_device_id=7710, source_epoch=None)
             mark_link_served(missing_mgmt, adapter_device_id=7711, source_epoch=None)

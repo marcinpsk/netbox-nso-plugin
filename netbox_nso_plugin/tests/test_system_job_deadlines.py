@@ -680,7 +680,7 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
         refused = []
         link_deadlines = []
 
-        def busy_pass(devices_by_owner, *, deadline, rotation):
+        def busy_pass(snapshot, *, deadline, rotation):
             # A link attempt that started before the cutoff and keeps calling the adapter.
             link_deadlines.append(deadline)
             stop = deadline + 10
@@ -816,7 +816,7 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             HeldRowLock(NSODeviceManagement.objects.get(pk=management.pk)),
             self.assertLogs("netbox_nso_plugin.link_runner", level="WARNING") as logs,
         ):
-            link_runner.drain_link_requests(None, deadline=time.monotonic() + 30, rotation=rotation)
+            link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
 
         self.assertTrue(any("lock wait timed out" in line for line in logs.output), logs.output)
         management.refresh_from_db()
@@ -1117,7 +1117,7 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             connection.execute_wrapper(overrun_the_second_claim),
             self.assertRaises(jobs._RunTimedOut),
         ):
-            link_runner.drain_link_requests(None, deadline=time.monotonic() + 30, rotation=rotation)
+            link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
 
         self.assertEqual(list(rotation["lock_skipped"]), [str(first.pk), str(second.pk)])
         second.refresh_from_db()
@@ -1864,7 +1864,7 @@ class TestSystemJobsSetTheirOwnTimeout(_CascadeFlushMixin, TransactionTestCase):
             rotation["after_pk"] = 1
             return 0, 0
 
-        def link_pass(devices_by_owner, *, deadline, rotation):
+        def link_pass(snapshot, *, deadline, rotation):
             rotation["lock_skipped"] = {"2": "2026-11-17T00:00:00+00:00"}
 
         def drain(*, deadline, compaction_deadline, rotation):

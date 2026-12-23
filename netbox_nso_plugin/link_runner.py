@@ -55,6 +55,18 @@ MAX_RETIREMENTS_PER_RUN = 10
 MAX_PENDING_ORPHAN_RETIREMENTS = 10
 #: At most this many orphan retirements are written in one pass, over all instances.
 MAX_ORPHAN_WRITES_PER_PASS = 10
+#: How long an automatic link request waits for the row lock (a page render must not wait longer).
+DIVERGENT_REQUEST_LOCK_TIMEOUT = "2s"
+#: The fields a page shows about a row's link, reloaded after an automatic link request.
+_LINK_DISPLAY_FIELDS = (
+    "onboard_status",
+    "link_requested",
+    "link_served",
+    "link_claim_token",
+    "link_claimed_at",
+    "link_retry_at",
+    "adapter_link_error",
+)
 _ADDRESS_ATTEMPTS = 3
 _NEVER = datetime.datetime.min.replace(tzinfo=datetime.UTC)
 _REFUSAL_REASONS = frozenset({"identity_claimed", "identity_leftover"})
@@ -288,15 +300,19 @@ def request_divergent_link(management) -> bool:
     """Request a link for a served row whose adapter device diverged, only while the row is as *management* read it.
 
     The automatic request of a page render or the periodic pass. A row that changed after that read
-    (newer demand, a claim, a refusal and its backoff) keeps its state: the request reads a snapshot
-    and must not clear a newer backoff. A locked row raises the lock-wait error at once (NOWAIT), so a
-    page render never waits for a row lock. On success, *management* shows the new request.
+    (newer demand, a claim, a refusal and its backoff) keeps its state. A row lock held longer than
+    :data:`DIVERGENT_REQUEST_LOCK_TIMEOUT` raises the lock-wait error, and the caller skips the row.
+    Afterwards *management* holds the row's current link fields.
     """
     from .models import NSODeviceManagement
 
     with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT current_setting('lock_timeout')")
+            previous = cursor.fetchone()[0]
+            cursor.execute("SELECT set_config('lock_timeout', %s, true)", [DIVERGENT_REQUEST_LOCK_TIMEOUT])
         observed = (
-            NSODeviceManagement.objects.select_for_update(nowait=True)
+            NSODeviceManagement.objects.select_for_update()
             .filter(
                 pk=management.pk,
                 onboard_status="",
@@ -307,11 +323,15 @@ def request_divergent_link(management) -> bool:
             .values_list("pk", flat=True)
             .first()
         )
-        if observed is None:
-            return False
-        NSODeviceManagement.objects.filter(pk=management.pk).update(link_requested=F("link_requested") + 1)
-    management.link_requested += 1
-    return True
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT set_config('lock_timeout', %s, true)", [previous])
+        if observed is not None:
+            NSODeviceManagement.objects.filter(pk=management.pk).update(link_requested=F("link_requested") + 1)
+    try:
+        management.refresh_from_db(fields=_LINK_DISPLAY_FIELDS)
+    except NSODeviceManagement.DoesNotExist:
+        logger.info("Management row %s was deleted during its link check", management.pk)
+    return observed is not None
 
 
 def link_state(management) -> LinkStatus:
@@ -959,18 +979,21 @@ def index_by_owner(devices) -> dict:
     return by_owner
 
 
-def drain_link_requests(devices_by_owner: dict | None, *, deadline: float, rotation: dict) -> LinkPassResult:
+def drain_link_requests(snapshot: tuple, *, deadline: float, rotation: dict) -> LinkPassResult:
     """Run one periodic link pass inside the job's *deadline*.
 
-    With an inventory: request a link for every served row whose adapter device diverged, and
-    retire orphan adapter devices within the valve. Then run due retirements and owed links,
-    least recently attempted first. All retirement sends of the run share one budget.
+    *snapshot* is the ``(rows, by_id, by_owner)`` triple of ``sync_cache._snapshot``: management
+    rows read before the adapter inventory, and that inventory (None when it was not read). With
+    an inventory: request a link for every served row whose adapter device diverged, and retire
+    orphan adapter devices within the valve. Then run due retirements and owed links, least
+    recently attempted first. All retirement sends of the run share one budget.
     """
     from .jobs import skipped_on_lock_timeout
 
+    rows, _by_id, devices_by_owner = snapshot
     result = LinkPassResult()
     if devices_by_owner is not None:
-        result.requested = _request_divergent(devices_by_owner, deadline=deadline)
+        result.requested = _request_divergent(rows, devices_by_owner, deadline=deadline)
         with skipped_on_lock_timeout("Link pass skipped its orphan pass"):
             result.orphaned = _write_orphan_retirements(devices_by_owner, deadline=deadline)
     budget = RetirementBudget()
@@ -979,13 +1002,21 @@ def drain_link_requests(devices_by_owner: dict | None, *, deadline: float, rotat
     return result
 
 
-def _request_divergent(devices_by_owner: dict, *, deadline: float) -> int:
+def _request_divergent(rows, devices_by_owner: dict, *, deadline: float) -> int:
+    """Request a link for each served row whose adapter device diverged.
+
+    *rows* were read before the inventory, so a link served after the inventory read keeps its newer
+    request number, and the conditional request leaves that row alone.
+    """
     from .jobs import skipped_on_lock_timeout
-    from .models import NSODeviceManagement
 
     requested = 0
-    rows = NSODeviceManagement.objects.select_related("nso_instance").filter(onboard_status="", link_claim_token="")
-    for row in rows.filter(link_served=F("link_requested")).order_by("pk"):
+    served = [
+        row
+        for row in rows
+        if not row.onboard_status and not row.link_claim_token and row.link_served == row.link_requested
+    ]
+    for row in sorted(served, key=lambda row: row.pk):
         if current_adapter_device(row, devices_by_owner) is not None:
             continue
         if time.monotonic() >= deadline:

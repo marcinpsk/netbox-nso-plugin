@@ -16,6 +16,7 @@ from netbox_nso_plugin import link_runner
 from netbox_nso_plugin.jobs import RefreshDeviceSyncCacheJob
 from netbox_nso_plugin.link_runner import LinkResult, run_link
 from netbox_nso_plugin.models import NSODeviceManagement, NSOFamilyReadState
+from netbox_nso_plugin.sync_cache import _snapshot
 
 from ._link_adapter import LinkAdapter
 from ._link_case import Gate, Worker, deadline, expire_backoff, make_device, make_instance, manage, mark_link_served
@@ -86,7 +87,7 @@ class TestOwedRows(_PassCase):
         self.adapter.before_apply = gate
         self.addCleanup(gate.release.set)
         started = time.monotonic()
-        link_runner.drain_link_requests(None, deadline=time.monotonic() + 1, rotation={})
+        link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 1, rotation={})
         elapsed = time.monotonic() - started
         self.assertTrue(gate.entered.is_set(), "the pass sent no link request")
         self.assertFalse(gate.release.is_set(), "the held request ended before the pass returned")
@@ -190,18 +191,73 @@ class TestDivergence(_PassCase):
         self.assert_unchanged(refused)
 
     def test_a_stale_divergence_scan_does_not_clear_a_newer_refusal(self):
-        """The periodic scan reads its rows first; a refusal that commits during the scan keeps its backoff."""
-        real = link_runner.current_adapter_device
-        refused = {}
+        """The periodic scan reads its rows before the inventory; a refusal after that read keeps its backoff."""
+        rows = [self._served_read()]
+        refused = self._refused_meanwhile()
+        link_runner.drain_link_requests((rows, None, {}), deadline=deadline(), rotation={})
+        self.assert_unchanged(refused)
 
-        def refusal_during_the_scan(management, devices_by_owner):
-            if not refused:
-                refused["row"] = self._refused_meanwhile()
-            return real(management, devices_by_owner)
+    def test_a_link_served_after_the_read_is_not_requested_again(self):
+        """A newer link that succeeds after the scan and the renders read the row stays served."""
+        from netbox_nso_plugin.sync_cache import refresh_sync_caches
 
-        with patch.object(link_runner, "current_adapter_device", side_effect=refusal_during_the_scan):
-            link_runner.drain_link_requests({}, deadline=deadline(), rotation={})
-        self.assert_unchanged(refused["row"])
+        rows, dashboard = [self._served_read()], [self._served_read()]
+        by_owner = link_runner.index_by_owner(self.adapter.inventory())
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(nso_device_name="div-renamed")
+        self.assertEqual(run_link(self.row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        served = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertFalse(served.link_owed)
+
+        result = link_runner.drain_link_requests((rows, None, by_owner), deadline=deadline(), rotation={})
+        # The render reads no adapter device for the row, so only the request number stops its request.
+        refresh_sync_caches(dashboard, snapshot=(dashboard, {}, {}))
+
+        self.assertEqual(result.requested, 0)
+        row = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertEqual((row.link_requested, row.link_served), (served.link_requested, served.link_served))
+        self.assertFalse(dashboard[0].link_owed, "the render shows the row's current, served link")
+
+    def test_a_render_that_loses_the_request_race_shows_the_pending_link(self):
+        from netbox_nso_plugin.sync_cache import refresh_sync_caches
+
+        first, second = [self._served_read()], [self._served_read()]
+        refresh_sync_caches(first, snapshot=(first, {}, {}))
+        refresh_sync_caches(second, snapshot=(second, {}, {}))
+        row = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertEqual(row.link_requested, row.link_served + 1, "one render requested the link")
+        self.assertTrue(first[0].link_owed)
+        self.assertTrue(second[0].link_owed)
+
+    def test_a_render_of_a_row_deleted_during_the_adapter_read_does_not_fail(self):
+        from netbox_nso_plugin.views import _serving_adapter_device
+
+        mgmt = self._served_read()
+        NSODeviceManagement.objects.filter(pk=self.row.pk).delete()
+        self.assertIsNone(_serving_adapter_device(mgmt, None))
+
+    def test_a_render_waits_out_a_brief_row_lock(self):
+        """A lock held for less than the request's lock wait delays the request; it does not skip it."""
+        from netbox_nso_plugin.views import _serving_adapter_device
+
+        locked = threading.Event()
+
+        def hold():
+            try:
+                with transaction.atomic():
+                    NSODeviceManagement.objects.select_for_update().get(pk=self.row.pk)
+                    locked.set()
+                    time.sleep(0.5)
+            finally:
+                connection.close()
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.addCleanup(holder.join, 10)
+        self.assertTrue(locked.wait(10))
+        mgmt = self._served_read()
+        self.assertIsNone(_serving_adapter_device(mgmt, None))
+        self.assertTrue(mgmt.link_owed)
+        self.assertTrue(NSODeviceManagement.objects.get(pk=self.row.pk).link_owed)
 
     def test_a_render_does_not_wait_for_a_held_row_lock(self):
         """A page render skips its link request while another transaction holds the row."""
@@ -400,7 +456,9 @@ class TestPassDeadline(_PassCase):
             self.adapter.add_device(netbox_device_id=owner, nso_instance="inst", nso_device_name=f"late-o{owner}")
         before = {row.pk: NSODeviceManagement.objects.get(pk=row.pk).link_requested for row in rows}
         result = link_runner.drain_link_requests(
-            link_runner.index_by_owner(self.adapter.inventory()), deadline=time.monotonic() - 1, rotation={}
+            _snapshot(list(NSODeviceManagement.objects.select_related("nso_instance"))),
+            deadline=time.monotonic() - 1,
+            rotation={},
         )
         self.assertEqual((result.requested, result.orphaned, result.retired, result.linked), (0, 0, 0, 0))
         after = {row.pk: NSODeviceManagement.objects.get(pk=row.pk).link_requested for row in rows}

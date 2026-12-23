@@ -346,8 +346,8 @@ class TestObservationSnapshot(TestCase):
         mark_link_served(self.management, adapter_device_id=self.management.adapter_device_id)
 
         # The served row's adapter device moved: the link pass requests and runs its link.
-        _rows, _by_id, by_owner = _snapshot([])
-        result = link_runner.drain_link_requests(by_owner, deadline=deadline(), rotation={})
+        snapshot = _snapshot(list(NSODeviceManagement.objects.select_related("nso_instance")))
+        result = link_runner.drain_link_requests(snapshot, deadline=deadline(), rotation={})
 
         self.assertEqual((result.requested, result.linked), (1, 1))
         self.management.refresh_from_db()

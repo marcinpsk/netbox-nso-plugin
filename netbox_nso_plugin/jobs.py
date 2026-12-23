@@ -385,7 +385,7 @@ class RefreshDeviceSyncCacheJob(_PluginSystemJob):
         if not outage:
             # The request limit too, so that a link request cannot spend the drain's share.
             with lock_waits_until(before_drain), requests_until(before_drain):
-                links = drain_link_requests(by_owner, deadline=before_drain, rotation=link_rotation)
+                links = drain_link_requests(snapshot, deadline=before_drain, rotation=link_rotation)
         # LAST, and on its own candidate query: the link pass above wrote the database.
         #
         # The one thing the fresh query must NOT re-litigate is a proven global outage. The
