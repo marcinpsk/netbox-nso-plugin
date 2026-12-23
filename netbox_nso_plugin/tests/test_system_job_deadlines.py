@@ -485,7 +485,8 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
 
         adapter_client.reset_session()
         with (
-            patch.object(jobs, "SYSTEM_JOB_BUDGET_SECONDS", 6),
+            # 24 s leaves the sends about 4 s of real time after the 20 s snapshot share, also on a loaded host.
+            patch.object(jobs, "SYSTEM_JOB_BUDGET_SECONDS", 24),
             patch.object(time, "monotonic", side_effect=lambda: clock() + delay),
             patch.object(self.adapter, "_handle", unresponsive_inventory),
             self.assertLogs(jobs.logger, level="WARNING") as logs,
@@ -494,14 +495,19 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
         self.assertEqual(len(read_timeouts), 1)
-        self.assertLessEqual(read_timeouts[0], 5)
+        self.assertLessEqual(read_timeouts[0], 20)
         self.assertIn(
             "RefreshDeviceSyncCacheJob: adapter snapshot reached its time limit",
             [record.getMessage() for record in logs.records],
         )
-        # A slow inventory read proves no outage, so the tick enters the per-device sends with time left.
+        # A slow inventory read proves no outage, so the per-device sends still run.
         [(entered_at, drain_deadline)] = drains
         self.assertLess(entered_at, drain_deadline)
+        self.assertEqual(self._unconsumed(device), 0)
+        self.assertTrue(
+            any(request["url"].endswith("/vlan-intent") for request in self.adapter.requests),
+            "no VLAN intent request reached the adapter",
+        )
 
     def test_a_snapshot_that_keeps_sending_past_its_cutoff_is_cut(self):
         """An HTTP/1.0 answer hands the socket to the response, and the cutoff must still reach it.
