@@ -241,12 +241,28 @@ class TestTheSendCarriesItsOwnDeadline(_DripCase):
         assert aborted_at[0] - cutoffs[0] < 1, "the wait ran past the cutoff by the setup time"
 
     def test_direct_delivery_bounds_a_dripping_response(self):
+        self._assert_direct_delivery_bounds_the_drip(vlan_id=881)
+
+    def test_a_slow_preparation_leaves_the_send_its_whole_budget(self):
+        from netbox_nso_plugin import delivery
+
+        real_render = delivery.render
+
+        def slow_render(*args, **kwargs):
+            # The audit and the render use more than the whole send budget.
+            time.sleep(1.5)
+            return real_render(*args, **kwargs)
+
+        with patch.object(delivery, "render", side_effect=slow_render):
+            self._assert_direct_delivery_bounds_the_drip(vlan_id=885)
+
+    def _assert_direct_delivery_bounds_the_drip(self, *, vlan_id):
         from netbox_nso_plugin import delivery, drain
         from netbox_nso_plugin.models import NSODeviceManagement
 
         from ._outbox_case import deliver_now
 
-        own_vlan(self.mgmt, 881, self.tag)
+        own_vlan(self.mgmt, vlan_id, self.tag)
         errors: list[BaseException] = []
 
         def deliver():

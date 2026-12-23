@@ -818,8 +818,8 @@ def deliver_now(key: str, device_id, adapter_device_id):
         audit_renderer_scopes,
     )
 
-    deadline_at = drain._send_clock() + drain.SEND_DEADLINE.total_seconds()
     if key in delivery.direct_keys():
+        deadline_at = drain._send_clock() + drain.SEND_DEADLINE.total_seconds()
         response = drain.push_now(device_id, key, force=True, deadline_at=deadline_at)
         if response is None:
             raise adapter_client.AdapterError("Switching preparation failed.", code="preparation_failed")
@@ -842,4 +842,6 @@ def deliver_now(key: str, device_id, adapter_device_id):
     if control is None:
         raise adapter_client.AdapterError("The adapter link of this device is not recorded.", code="link_not_ready")
     rendered = delivery.render(key, device_id, adapter_device_id)
+    # The send budget starts after the audit and the render, so that a slow preparation cannot use it.
+    deadline_at = drain._send_clock() + drain.SEND_DEADLINE.total_seconds()
     return delivery.send(rendered, rendered.payload, link_control_seq=control, deadline_at=deadline_at)
