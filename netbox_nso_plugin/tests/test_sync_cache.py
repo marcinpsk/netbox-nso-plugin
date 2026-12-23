@@ -401,19 +401,19 @@ class TestRefreshSyncCacheConcurrency(_CascadeFlushMixin, IntentPushResetMixin, 
 
         first = self._mgmt("cache-race-first", 196)
         second = self._mgmt("cache-race-second", 197)
-        real_request = link_runner.request_link
+        real_request = link_runner.request_divergent_link
         edited = []
 
-        def edit_then_request(management_pk):
-            if management_pk == first.pk and not edited:
+        def edit_then_request(management, **kwargs):
+            if management.pk == first.pk and not edited:
                 edited.append(True)
                 in_thread(lambda: NSODeviceManagement.objects.filter(pk=first.pk).update(last_sync_status="concurrent"))
-            return real_request(management_pk)
+            return real_request(management, **kwargs)
 
         errors = []
         with (
             patch("netbox_nso_plugin.adapter_client.list_devices", return_value=[]),
-            patch.object(link_runner, "request_link", side_effect=edit_then_request),
+            patch.object(link_runner, "request_divergent_link", side_effect=edit_then_request),
         ):
             try:
                 result = refresh_sync_caches(NSODeviceManagement.objects.order_by("-pk"))

@@ -305,21 +305,20 @@ def request_link(management_pk: int) -> int | None:
         return NSODeviceManagement.objects.filter(pk=management_pk).values_list("link_requested", flat=True).get()
 
 
-def request_divergent_link(management) -> bool:
+def request_divergent_link(management, *, deadline: float | None = None) -> bool:
     """Request a link for a served row whose adapter device diverged, only while the row is as *management* read it.
 
     The automatic request of a page render or the periodic pass. A row that changed after that read
-    (newer demand, a claim, a refusal and its backoff) keeps its state. A lock held longer than
-    :data:`DIVERGENT_REQUEST_LOCK_SECONDS` raises the lock-wait error, and the caller skips the row.
-    Afterwards *management* holds the row's current link state and adapter device.
+    (newer demand, a claim, a refusal and its backoff) keeps its state. A lock wait that passes
+    :data:`DIVERGENT_REQUEST_LOCK_SECONDS`, or the monotonic *deadline*, raises the lock-wait error,
+    and the caller skips the row. Afterwards *management* holds the row's current link state and
+    adapter device.
     """
+    from .jobs import lock_waits_until
     from .models import NSODeviceManagement
 
-    with transaction.atomic():
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT current_setting('lock_timeout')")
-            previous = cursor.fetchone()[0]
-            cursor.execute("SELECT set_config('lock_timeout', %s, true)", [f"{DIVERGENT_REQUEST_LOCK_SECONDS}s"])
+    limit = time.monotonic() + DIVERGENT_REQUEST_LOCK_SECONDS
+    with lock_waits_until(limit if deadline is None else min(deadline, limit)), transaction.atomic():
         observed = (
             # of=self and no default ordering: ordering by the device FK would join and lock dcim_device.
             NSODeviceManagement.objects.select_for_update(of=("self",))
@@ -345,8 +344,6 @@ def request_divergent_link(management) -> bool:
             management.refresh_from_db(fields=LINK_RELOAD_FIELDS)
         except NSODeviceManagement.DoesNotExist:
             logger.info("Management row %s was deleted during its link check", management.pk)
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT set_config('lock_timeout', %s, true)", [previous])
     return observed is not None
 
 
@@ -1032,7 +1029,7 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float) -> int:
     *rows* were read before the inventory, so a link served after the inventory read keeps its newer
     request number, and the conditional request leaves that row alone.
     """
-    from .jobs import lock_waits_until, skipped_on_lock_timeout
+    from .jobs import skipped_on_lock_timeout
 
     requested = 0
     served = [
@@ -1046,12 +1043,8 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float) -> int:
         if time.monotonic() >= deadline:
             logger.info("Link pass stopped its divergence check at its deadline")
             break
-        # The job's lock bound would replace the request's own limit: a locked row must not use up the pass.
-        with (
-            skipped_on_lock_timeout(f"Link pass skipped management row {row.pk}"),
-            lock_waits_until(min(deadline, time.monotonic() + DIVERGENT_REQUEST_LOCK_SECONDS)),
-        ):
-            requested += int(request_divergent_link(row))
+        with skipped_on_lock_timeout(f"Link pass skipped management row {row.pk}"):
+            requested += int(request_divergent_link(row, deadline=deadline))
     return requested
 
 
