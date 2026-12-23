@@ -57,6 +57,8 @@ MAX_PENDING_ORPHAN_RETIREMENTS = 10
 MAX_ORPHAN_WRITES_PER_PASS = 10
 #: How long an automatic link request waits for a lock, in a page render and in the periodic pass.
 DIVERGENT_REQUEST_LOCK_SECONDS = 2
+#: The part of the pass's remaining time the divergence scan may use; the rest is for retirements and owed links.
+DIVERGENCE_SCAN_SHARE = 0.5
 #: The row fields an automatic link request reloads: every field a claim or a record writes.
 LINK_RELOAD_FIELDS = (
     "onboard_status",
@@ -1011,7 +1013,8 @@ def drain_link_requests(snapshot: tuple, *, deadline: float, rotation: dict) -> 
         return time.monotonic() < deadline
 
     if devices_by_owner is not None and in_time():
-        result.requested = _request_divergent(rows, devices_by_owner, deadline=deadline, rotation=rotation)
+        scan_deadline = time.monotonic() + (deadline - time.monotonic()) * DIVERGENCE_SCAN_SHARE
+        result.requested = _request_divergent(rows, devices_by_owner, deadline=scan_deadline, rotation=rotation)
         if in_time():
             with skipped_on_lock_timeout("Link pass skipped its orphan pass"):
                 result.orphaned = _write_orphan_retirements(devices_by_owner, deadline=deadline)

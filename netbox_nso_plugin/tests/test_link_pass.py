@@ -457,11 +457,46 @@ class TestDivergence(_PassCase):
             with self.assertLogs("netbox_nso_plugin.jobs", "WARNING"):
                 link_runner.drain_link_requests((rows, None, {}), deadline=time.monotonic() + 1, rotation=rotation)
 
+        before = NSODeviceManagement.objects.get(pk=other.pk).link_requested
         one_pass()
-        self.assertFalse(NSODeviceManagement.objects.get(pk=other.pk).link_owed, "the locked row used the pass")
+        self.assertEqual(
+            NSODeviceManagement.objects.get(pk=other.pk).link_requested, before, "the locked row was first"
+        )
         self.assertIn(str(self.row.pk), rotation["divergence_skipped"])
         one_pass()
-        self.assertTrue(NSODeviceManagement.objects.get(pk=other.pk).link_owed)
+        self.assertGreater(NSODeviceManagement.objects.get(pk=other.pk).link_requested, before)
+
+    def test_locked_divergent_rows_leave_the_pass_time_for_owed_links(self):
+        """The divergence scan uses at most its share of the pass, so an owed link still runs."""
+        locked = [self.row]
+        for index in range(2):
+            [row] = self.rows(1, f"div-held-{index}")
+            run_link(row.pk, deadline=deadline())
+            locked.append(row)
+        [owed] = self.rows(1, "div-owed")
+        for row in locked:
+            self.hold_lock(NSODeviceManagement.objects.filter(pk=row.pk))
+        rows = list(NSODeviceManagement.objects.select_related("nso_instance").order_by("pk"))
+        with self.assertLogs("netbox_nso_plugin.jobs", "WARNING"):
+            result = link_runner.drain_link_requests((rows, None, {}), deadline=time.monotonic() + 3, rotation={})
+        self.assertEqual(result.linked, 1)
+        self.assertTrue(NSODeviceManagement.objects.get(pk=owed.pk).link_ready)
+
+    def test_a_newer_control_link_after_the_read_is_not_requested_again(self):
+        """A control-only link keeps the adapter device and epoch; only the request number shows it is newer."""
+        from netbox_nso_plugin.sync_cache import refresh_sync_caches
+
+        dashboard = [self._served_read()]
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(manage_description=True)
+        self.assertEqual(run_link(self.row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        served = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertEqual(
+            (served.adapter_device_id, served.adapter_source_epoch),
+            (dashboard[0].adapter_device_id, dashboard[0].adapter_source_epoch),
+        )
+        refresh_sync_caches(dashboard, snapshot=(dashboard, {}, {}))
+        row = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertEqual((row.link_requested, row.link_served), (served.link_requested, served.link_served))
 
     def test_a_table_lock_queued_behind_the_request_does_not_hold_its_reload(self):
         """An ACCESS EXCLUSIVE lock that queues behind the request's transaction cannot hold the row reload."""
