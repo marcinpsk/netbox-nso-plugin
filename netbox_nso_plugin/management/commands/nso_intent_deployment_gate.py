@@ -143,6 +143,14 @@ class Command(BaseCommand):
             ),
         )
         actions.add_argument(
+            "--link",
+            action="store_true",
+            help=(
+                "Run the adapter link of --device ID, or of every row that owes a link. Require a "
+                "paired-activation gate. Keep work quiesced."
+            ),
+        )
+        actions.add_argument(
             "--prepare-store",
             action="store_true",
             help=(
@@ -218,6 +226,8 @@ class Command(BaseCommand):
                     control.verification_attempt = None
                     control.save(update_fields=("verification_attempt",))
                 self.stdout.write("Verification probe authority revoked; normal work stays quiesced")
+            elif options["link"]:
+                self._link(options["device_id"])
             elif options["import_routers"] or options["accept_routers"] or options["prepare_store"]:
                 self._maintenance(options)
             elif options["verify"] or options["resume"]:
@@ -266,6 +276,27 @@ class Command(BaseCommand):
             raise
         self.stdout.write(self.style.SUCCESS("Deployment gate prepared; keep both components quiesced"))
 
+    def _link(self, device_id):
+        """Run owed links under the gate: the ordinary runner waits until the gate opens."""
+        from netbox_nso_plugin.deployment_probe import maintenance_gate
+        from netbox_nso_plugin.models import LINK_OWED, NSODeviceManagement
+
+        rows = NSODeviceManagement.objects.filter(LINK_OWED).order_by("pk")
+        if device_id is not None:
+            if not NSODeviceManagement.objects.filter(device_id=device_id).exists():
+                raise CommandError(f"No NSO-managed device exists for id {device_id}")
+            rows = rows.filter(device_id=device_id)
+        failed = []
+        with maintenance_gate(), gate_bypass():
+            for pk, owner in list(rows.values_list("pk", "device_id")):
+                run = _run_owed_link(pk)
+                self.stdout.write(f"Device {owner}: link {run.result}" + (f" ({run.message})" if run.message else ""))
+                if NSODeviceManagement.objects.filter(LINK_OWED, pk=pk).exists():
+                    failed.append(owner)
+        if failed:
+            raise CommandError(f"Devices {failed} still owe their adapter link; fix the cause and run --link again")
+        self.stdout.write("Every selected adapter link is served; normal work stays quiesced")
+
     def _maintenance(self, options):
         from netbox_nso_plugin.deployment_probe import maintenance_gate, read_bgp
         from netbox_nso_plugin.models import NSODeviceManagement
@@ -283,6 +314,10 @@ class Command(BaseCommand):
         )
         if management is None:
             raise CommandError("Maintenance requires a linked managed device")
+        if not management.link_ready:
+            raise CommandError(
+                f"Device {management.device_id} owes its adapter link: run --link --device {management.device_id} first"
+            )
         with maintenance_gate(), gate_bypass(), suppress_intent_push():
             if options["import_routers"]:
                 read_bgp(management)
@@ -416,10 +451,15 @@ class Command(BaseCommand):
             blockers = drain.gate_blockers()
             if blockers:
                 raise CommandError("Deployment gate changed before verification: " + "; ".join(blockers))
-            mgmt = NSODeviceManagement.objects.filter(device_id=device_id, adapter_device_id__isnull=False).first()
+            mgmt = NSODeviceManagement.objects.filter(device_id=device_id).first()
             if mgmt is None:
-                raise CommandError(f"No linked NSO-managed device exists for id {device_id}")
+                raise CommandError(f"No NSO-managed device exists for id {device_id}")
             with gate_bypass():
+                if mgmt.link_owed:
+                    run = _run_owed_link(mgmt.pk)
+                    mgmt.refresh_from_db()
+                    if not mgmt.link_ready:
+                        raise CommandError(f"The adapter link of device {device_id} did not complete: {run.result}")
                 self._static_push(device_id, mgmt)
             blockers = drain.gate_blockers()
             if blockers:
@@ -510,6 +550,13 @@ class Command(BaseCommand):
                     )
                 raise
         self.stdout.write(self.style.SUCCESS("Deployment verification passed; normal intent operation resumed"))
+
+
+def _run_owed_link(management_pk):
+    """Run one link attempt for a row in a maintenance window."""
+    from netbox_nso_plugin import link_runner
+
+    return link_runner.run_link(management_pk, deadline=time.monotonic() + link_runner.LINK_ATTEMPT_BUDGET_SECONDS)
 
 
 def router_inventory(management):

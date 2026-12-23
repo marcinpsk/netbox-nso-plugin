@@ -246,7 +246,9 @@ def _lock_provision_identity(device_id, instance, nso_name):
 
     lock_device_intent_transaction(device_id)
     # Serialize sequence allocation for claims on the same adapter instance.
-    NSOInstance.objects.select_for_update(no_key=True).get(pk=instance.pk)
+    locked = NSOInstance.objects.select_for_update(no_key=True).get(pk=instance.pk)
+    if locked.adapter_instance_id != instance.adapter_instance_id:
+        return None, "The adapter instance id of this NSO instance changed. Try again."
     return _provision_identity(device_id, instance, nso_name, lock_device=True)
 
 

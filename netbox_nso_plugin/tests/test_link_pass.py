@@ -8,7 +8,6 @@ import datetime
 import time
 from unittest.mock import patch
 
-from django.db import transaction
 from django.test import TestCase, TransactionTestCase
 
 from netbox_nso_plugin import link_runner
@@ -19,6 +18,19 @@ from netbox_nso_plugin.models import NSODeviceManagement, NSOFamilyReadState
 from ._link_adapter import LinkAdapter
 from ._link_case import deadline, expire_backoff, make_device, make_instance, manage, mark_link_served
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
+
+
+def read(row, incarnation, *, source_epoch=1, attempt_id=1, family="bfd"):
+    """Publish one read of *family* from the adapter store *incarnation* through the real read gate."""
+    from ._scope_observation_case import publish_scope_observation
+    from .test_read_gate import _INC_A, _INC_B, _Recorder, _rs
+
+    row = NSODeviceManagement.objects.get(pk=row.pk)
+    body = _Recorder()
+    uuid, born = {"store-a": _INC_A, "store-b": _INC_B}[incarnation]
+    state = _rs(attempt_id=attempt_id, source_epoch=source_epoch, incarnation=uuid, incarnation_born=born)
+    result = publish_scope_observation(row, family, state, body, epoch=row.adapter_device_id)
+    return result.disposition, body.calls
 
 
 def tick(seconds: float = 200, rotations=None):
@@ -137,37 +149,35 @@ class TestDivergence(_PassCase):
         self.assertEqual((row.adapter_link_error, row.link_owed), ("", False))
 
     def test_the_first_adopted_incarnation_requests_no_link(self):
-        """A row that never adopted a store incarnation has no rebuilt store to re-link against."""
-        from netbox_nso_plugin.read_gate import _adopt_incarnation
+        """A first read at the epoch the link recorded adopts the store and runs; no second link."""
+        from netbox_nso_plugin.read_gate import RAN
 
+        self.assertEqual(read(self.row, "store-a"), (RAN, 1))
         row = NSODeviceManagement.objects.get(pk=self.row.pk)
-        self.assertEqual(row.adapter_incarnation, "")
-        with transaction.atomic():
-            _adopt_incarnation(row, "incarnation-a", datetime.datetime(2030, 1, 1, tzinfo=datetime.UTC))
-        self.assertFalse(NSODeviceManagement.objects.get(pk=self.row.pk).link_owed)
+        self.assertNotEqual(row.adapter_incarnation, "")
+        self.assertFalse(row.link_owed)
 
-    def test_a_new_store_incarnation_requests_a_link(self):
-        """Acceptance 5, interleaving 8: the adoption invalidates baselines and re-links the row."""
-        from netbox_nso_plugin.read_gate import _adopt_incarnation
+    def test_a_new_store_incarnation_waits_for_a_link(self):
+        """Acceptance 5, interleaving 8, F2: a rebuilt store fences reads until a link confirms the source."""
+        from netbox_nso_plugin.read_gate import RAN, SKIPPED_UNAVAILABLE
 
-        NSODeviceManagement.objects.filter(pk=self.row.pk).update(adapter_incarnation="incarnation-a")
-        row = NSODeviceManagement.objects.get(pk=self.row.pk)
-        with transaction.atomic():
-            _adopt_incarnation(row, "incarnation-b", datetime.datetime(2030, 1, 1, tzinfo=datetime.UTC))
+        self.assertEqual(read(self.row, "store-a"), (RAN, 1))
+        self.assertEqual(read(self.row, "store-b", attempt_id=1), (SKIPPED_UNAVAILABLE, 0))
         row = NSODeviceManagement.objects.get(pk=self.row.pk)
         self.assertTrue(row.link_owed)
-        self.assertIsNone(row.adapter_source_epoch)
+        self.assertTrue(row.source_rekey_pending)
+        self.assertFalse(row.link_ready)
+        self.assertEqual(read(self.row, "store-b", attempt_id=1), (SKIPPED_UNAVAILABLE, 0))
         tick()
         row.refresh_from_db()
         self.assertTrue(row.link_ready)
         self.assertEqual(row.adapter_source_epoch, 1)
+        self.assertEqual(read(self.row, "store-b", attempt_id=2), (RAN, 1))
 
 
 class TestAdapterRestore(_PassCase):
     def test_an_adapter_restore_that_resurrects_a_retired_device(self):
         """Interleaving 8: the resurrected device of a live row is re-bound; one of a deleted row is retired."""
-        from netbox_nso_plugin.read_gate import _adopt_incarnation
-
         live = manage(make_device("res", 1), instance=self.instance, name="res-live")
         gone_device = make_device("res", 2)
         gone = manage(gone_device, instance=self.instance, name="res-gone")
@@ -194,10 +204,13 @@ class TestAdapterRestore(_PassCase):
             key={"kind": "management", "management_key": gone.pk},
             seq=1,
         )
-        NSODeviceManagement.objects.filter(pk=live.pk).update(adapter_incarnation="before-restore")
         row = NSODeviceManagement.objects.get(pk=live.pk)
-        with transaction.atomic():
-            _adopt_incarnation(row, "restored", datetime.datetime(2031, 1, 1, tzinfo=datetime.UTC))
+        from netbox_nso_plugin.read_gate import RAN
+
+        self.assertEqual(read(row, "store-a")[0], RAN)
+        from netbox_nso_plugin.read_gate import SKIPPED_UNAVAILABLE
+
+        self.assertEqual(read(row, "store-b"), (SKIPPED_UNAVAILABLE, 0))
 
         tick()
         tick()
@@ -206,6 +219,84 @@ class TestAdapterRestore(_PassCase):
         self.assertTrue(row.link_ready)
         self.assertEqual(row.adapter_device_id, resurrected)
         self.assertEqual(self.adapter.owned(gone_device.pk), [])
+
+
+class TestRetirementBudget(_PassCase):
+    """F7, F8: one retirement budget per run, and both queues rotate by their last attempt."""
+
+    def served(self, count, tag):
+        rows = self.rows(count, tag)
+        for row in rows:
+            run_link(row.pk, deadline=deadline())
+        return rows
+
+    def test_one_run_sends_at_most_the_retirement_budget(self):
+        """F7: due retirements and the retirements a link runs first share one budget."""
+        from netbox_nso_plugin.models import NSODeviceManagement as Row
+
+        gone = self.served(link_runner.MAX_RETIREMENTS_PER_RUN, "gone")
+        [moved] = self.served(1, "moved")
+        for row in gone:
+            Row.objects.filter(pk=row.pk).delete()
+        Row.objects.filter(pk=moved.pk).update(device_id=make_device("moved", 9).pk)
+        tick()
+        self.assertEqual(len(self.adapter.link_requests("DELETE")), link_runner.MAX_RETIREMENTS_PER_RUN)
+
+    def test_busy_retirements_rotate_behind_a_waiting_one(self):
+        """F8: retirements that answer device_busy move behind one that never ran."""
+        from netbox_nso_plugin.models import NSOLinkRetirement
+
+        gone = self.served(link_runner.MAX_RETIREMENTS_PER_RUN + 1, "busy")
+        for row in gone:
+            NSODeviceManagement.objects.filter(pk=row.pk).delete()
+        self.adapter.busy_retirements = {row.device_id for row in gone[:-1]}
+        tick()
+        self.assertEqual(len(self.adapter.link_requests("DELETE")), link_runner.MAX_RETIREMENTS_PER_RUN)
+        self.assertEqual(len(self.adapter.owned(gone[-1].device_id)), 1)
+        # Five minutes pass: the one-minute backoff of the busy answers is over.
+        NSOLinkRetirement.objects.update(retry_at=None)
+        tick()
+        self.assertEqual(self.adapter.owned(gone[-1].device_id), [], "the waiting retirement never ran")
+
+    def test_rows_waiting_for_busy_retirements_rotate_behind_an_owed_row(self):
+        """F8: a row whose retirements cannot run moves behind an unrelated owed control change."""
+        from netbox_nso_plugin.models import NSOLinkRetirement
+
+        moved = self.served(link_runner.MAX_LINK_RUNS_PER_RUN, "mv")
+        [other] = self.served(1, "other")
+        self.adapter.busy_retirements = {row.device_id for row in moved}
+        for index, row in enumerate(moved):
+            NSODeviceManagement.objects.filter(pk=row.pk).update(device_id=make_device("mv-new", index).pk)
+        NSODeviceManagement.objects.filter(pk=other.pk).update(auto_apply=True)
+        tick()
+        self.assertTrue(NSODeviceManagement.objects.get(pk=other.pk).link_owed)
+        NSOLinkRetirement.objects.update(retry_at=None)
+        tick()
+        self.assertTrue(NSODeviceManagement.objects.get(pk=other.pk).link_ready, "the owed control change starved")
+
+
+class TestPassDeadline(_PassCase):
+    """F12: discovery and the orphan pass stop at the pass deadline."""
+
+    def test_an_expired_deadline_requests_nothing_and_retires_nothing(self):
+        from netbox_nso_plugin.models import NSOLinkRetirement
+
+        rows = self.rows(3, "late")
+        for row in rows:
+            run_link(row.pk, deadline=deadline())
+        for row in rows:
+            for device in self.adapter.owned(row.device_id):
+                device["source_epoch"] = 9
+        for owner in (881001, 881002, 881003, 881004):
+            self.adapter.add_device(netbox_device_id=owner, nso_instance="inst", nso_device_name=f"late-o{owner}")
+        before = {row.pk: NSODeviceManagement.objects.get(pk=row.pk).link_requested for row in rows}
+        result = link_runner.drain_link_requests(
+            link_runner.index_by_owner(self.adapter.inventory()), deadline=time.monotonic() - 1, rotation={}
+        )
+        self.assertEqual((result.requested, result.orphaned, result.retired, result.linked), (0, 0, 0, 0))
+        after = {row.pk: NSODeviceManagement.objects.get(pk=row.pk).link_requested for row in rows}
+        self.assertEqual(after, before)
+        self.assertFalse(NSOLinkRetirement.objects.exists())
 
 
 class TestAddressDemand(_PassCase):

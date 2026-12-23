@@ -9,21 +9,23 @@ attempt's key exactly when its provision job reaches the mapping step.
 
 from __future__ import annotations
 
+import threading
 import time
 from unittest.mock import patch
 
+from django.db import IntegrityError, transaction
 from django.test import TransactionTestCase
 from utilities.exceptions import PermissionsViolation
 
 from netbox_nso_plugin import link_runner
 from netbox_nso_plugin.jobs import RefreshDeviceSyncCacheJob
 from netbox_nso_plugin.link_runner import LinkResult, run_link
-from netbox_nso_plugin.models import NSODeviceManagement, NSOLinkRetirement, NSOProvisionTombstone
+from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOLinkRetirement, NSOProvisionTombstone
 from netbox_nso_plugin.onboarding import RETIREMENT_PENDING_MESSAGE, onboard_candidate
 from netbox_nso_plugin.provision_lifecycle import sweep_provision_tombstones
 
 from ._link_adapter import LinkAdapter
-from ._link_case import deadline, make_instance, manage
+from ._link_case import Worker, deadline, make_instance, manage
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 from .test_onboarding import _device
 
@@ -53,6 +55,47 @@ class _ProvisionCase(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCa
 
     def provision_requests(self):
         return [request for request in self.adapter.requests if request["path"] == "/api/v1/devices/provision"]
+
+
+class TestProvisionInstanceIdentity(_ProvisionCase):
+    """F3: the adapter instance id stays fixed from attempt creation to the management row."""
+
+    def setUp(self):
+        super().setUp()
+        self.fresh = make_instance("fresh")
+        self.adapter.instances.add("fresh")
+
+    def test_an_instance_id_change_during_the_post_is_refused(self):
+        entered, release = threading.Event(), threading.Event()
+        real = self.adapter._provision
+
+        def held(body):
+            entered.set()
+            assert release.wait(30), "the held provision was never released"
+            return real(body)
+
+        self.adapter._provision = held
+        worker = Worker(lambda: onboard_candidate(self.device, self.fresh, ned_id=NED)).start()
+        assert entered.wait(15), "the provision never reached the adapter"
+        try:
+            with self.assertRaises(IntegrityError), transaction.atomic():
+                NSOInstance.objects.filter(pk=self.fresh.pk).update(adapter_instance_id="corrected")
+        finally:
+            release.set()
+        self.assertTrue(worker.wait_result()["ok"])
+        tombstone = NSOProvisionTombstone.objects.get(netbox_device_id=self.device.pk)
+        row = NSODeviceManagement.objects.select_related("nso_instance").get(device=self.device)
+        self.assertEqual(row.nso_instance.adapter_instance_id, tombstone.nso_instance)
+        self.assertEqual(tombstone.nso_instance, "fresh")
+
+    def test_an_instance_id_changed_before_the_attempt_is_refused(self):
+        stale = NSOInstance.objects.get(pk=self.fresh.pk)
+        NSOInstance.objects.filter(pk=self.fresh.pk).update(adapter_instance_id="corrected")
+        result = onboard_candidate(self.device, stale, ned_id=NED)
+        self.assertFalse(result["ok"])
+        self.assertIn("instance id", result["error"])
+        self.assertFalse(NSOProvisionTombstone.objects.filter(netbox_device_id=self.device.pk).exists())
+        self.assertEqual(self.provision_requests(), [])
 
 
 class TestProvisionFence(_ProvisionCase):

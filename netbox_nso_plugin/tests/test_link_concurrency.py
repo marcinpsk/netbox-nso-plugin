@@ -183,12 +183,12 @@ class TestOrphanRecheck(_ConcurrencyCase):
         self.adapter.add_device(netbox_device_id=device.pk, nso_instance="inst", nso_device_name="arriving")
 
         def create():
-            lock_device_intent_transaction(device.pk)
+            # The management writer takes L4(N) itself; the test does not take it for it.
             manage(device, instance=self.instance, name="arriving")
 
         with Holder(create):
             by_owner = link_runner.index_by_owner(self.adapter.inventory())
-            worker = PidWorker(lambda: link_runner._write_orphan_retirements(by_owner)).start()
+            worker = PidWorker(lambda: link_runner._write_orphan_retirements(by_owner, deadline=deadline())).start()
             wait_until_postgres_blocks(worker.pid, "the orphan re-check", locktype="advisory")
         self.assertEqual(worker.wait_result(), 0)
         self.assertFalse(NSOLinkRetirement.objects.exists())
@@ -232,6 +232,30 @@ class TestTombstoneLockOrder(_ConcurrencyCase):
         self.assertTrue(create.wait_result()["ok"])
         earlier.refresh_from_db()
         self.assertEqual(earlier.state, "closed")
+
+
+class TestOpenAttemptPollLockOrder(_ConcurrencyCase):
+    def test_the_open_attempt_poll_takes_the_device_lock_first(self):
+        """Rule A, review guard note: the poll of an open attempt queues on L4(N) before the tombstone row."""
+        from netbox_nso_plugin.onboarding import onboard_candidate
+        from netbox_nso_plugin.provision_lifecycle import sweep_provision_tombstones
+
+        from .test_onboarding import _device
+
+        anchor = manage(make_device("poll", 1), instance=self.instance, name="poll-anchor")
+        run_link(anchor.pk, deadline=deadline())
+        device = _device("conc-poll", ip="198.51.100.41/32")
+        self.adapter.hold_provisions = True
+        self.assertTrue(
+            onboard_candidate(device, self.instance, ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114")["ok"]
+        )
+        tombstone = NSOProvisionTombstone.objects.get(netbox_device_id=device.pk, state="open")
+
+        with Holder(lambda: lock_device_intent_transaction(device.pk)):
+            poll = PidWorker(lambda: sweep_provision_tombstones(tombstone.provision_attempt_id)).start()
+            wait_until_postgres_blocks(poll.pid, "the open attempt poll", locktype="advisory")
+        self.assertEqual(poll.wait_result(), (1, 0))
+        self.assertEqual(NSOProvisionTombstone.objects.get(pk=tombstone.pk).state, "open")
 
 
 class TestClaimsShareTheInstanceRow(_ConcurrencyCase):

@@ -359,17 +359,25 @@ class NSOInstance(NetBoxModel):
         return cls.objects.filter(is_default=True).first()
 
     def clean(self):
-        """Refuse an adapter instance id change while a management row references the instance."""
+        """Refuse an adapter instance id change while a management row or an open provision uses the instance."""
         super().clean()
         if self.pk is None:
             return
         stored = NSOInstance.objects.filter(pk=self.pk).values_list("adapter_instance_id", flat=True).first()
-        if stored is not None and stored != self.adapter_instance_id and self.managed_devices.exists():
+        if stored is None or stored == self.adapter_instance_id:
+            return
+        if self.managed_devices.exists():
             raise ValidationError(
                 {
                     "adapter_instance_id": (
                         "Managed devices use this instance. Move them to a corrected instance before you change it."
                     )
+                }
+            )
+        if NSOProvisionTombstone.objects.filter(state="open", nso_instance=stored).exists():
+            raise ValidationError(
+                {
+                    "adapter_instance_id": "A provision is in progress on this instance. Change it after the provision ends."
                 }
             )
 

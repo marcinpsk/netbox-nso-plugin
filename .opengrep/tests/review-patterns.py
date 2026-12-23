@@ -4097,10 +4097,36 @@ def link_record_outside_the_runner(row, rows, message):
     update_mirror_fields(row, adapter_link_error=message)
     # ruleid: nso-link-record-outside-runner
     intent_state.update_mirror_fields(row, adapter_link_error=message)
+    # ruleid: nso-link-record-outside-runner
+    update_mirror_fields(row, link_served=3)
+    # ruleid: nso-link-record-outside-runner
+    intent_state.update_mirror_fields(row, link_claim_token="")
+    # ruleid: nso-link-record-outside-runner
+    update_mirror_fields(row, link_control_seq=9)
+    # ruleid: nso-link-record-outside-runner
+    row.adapter_device_id = 17
+    # ruleid: nso-link-record-outside-runner
+    update_mirror_fields(row, adapter_device_id=17)
+    # ruleid: nso-link-record-outside-runner
+    intent_state.update_mirror_fields(row, link_served=3)
+    # ruleid: nso-link-record-outside-runner
+    update_mirror_fields(row, link_claim_token="")
+    # ruleid: nso-link-record-outside-runner
+    intent_state.update_mirror_fields(row, link_control_seq=9)
+    # ruleid: nso-link-record-outside-runner
+    intent_state.update_mirror_fields(row, adapter_device_id=17)
+    # ruleid: nso-link-record-outside-runner
+    NSODeviceManagement.objects.filter(pk=row.pk).update(adapter_device_id=17)
+    # ruleid: nso-link-record-outside-runner
+    models.NSODeviceManagement.objects.filter(pk=row.pk).update(adapter_device_id=17)
     # ok: nso-link-record-outside-runner
     rows.update(last_sync_status="succeeded")
     # ok: nso-link-record-outside-runner
     error = row.adapter_link_error
+    # ok: nso-link-record-outside-runner
+    NSOProvisionTombstone.objects.filter(pk=row.pk).update(adapter_device_id=17)
+    # ok: nso-link-record-outside-runner
+    update_mirror_fields(row, last_sync_status="succeeded")
 
 
 def link_request_direct_bump(row, rows):

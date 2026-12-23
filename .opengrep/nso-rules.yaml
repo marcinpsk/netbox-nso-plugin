@@ -1441,6 +1441,17 @@ rules:
       - pattern: $Q.update(..., adapter_link_error=$V, ...)
       - pattern: update_mirror_fields(..., adapter_link_error=$V, ...)
       - pattern: $M.update_mirror_fields(..., adapter_link_error=$V, ...)
+      - pattern: update_mirror_fields(..., link_served=$V, ...)
+      - pattern: $M.update_mirror_fields(..., link_served=$V, ...)
+      - pattern: update_mirror_fields(..., link_claim_token=$V, ...)
+      - pattern: $M.update_mirror_fields(..., link_claim_token=$V, ...)
+      - pattern: update_mirror_fields(..., link_control_seq=$V, ...)
+      - pattern: $M.update_mirror_fields(..., link_control_seq=$V, ...)
+      - pattern: $X.adapter_device_id = $V
+      - pattern: update_mirror_fields(..., adapter_device_id=$V, ...)
+      - pattern: $M.update_mirror_fields(..., adapter_device_id=$V, ...)
+      - pattern: NSODeviceManagement.objects.filter(...).update(..., adapter_device_id=$V, ...)
+      - pattern: $MOD.NSODeviceManagement.objects.filter(...).update(..., adapter_device_id=$V, ...)
     paths:
       include: ["netbox_nso_plugin/**/*.py"]
       exclude: ["**/tests/**", "netbox_nso_plugin/link_runner.py"]

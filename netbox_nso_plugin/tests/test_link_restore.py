@@ -9,16 +9,22 @@ import time
 from unittest.mock import patch
 
 from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.test import TransactionTestCase
 
 from netbox_nso_plugin import deployment, link_runner
 from netbox_nso_plugin.jobs import RefreshDeviceSyncCacheJob
 from netbox_nso_plugin.link_runner import run_link
-from netbox_nso_plugin.models import NSODeviceManagement, NSOFamilyReadState, NSOLinkRetirement
+from netbox_nso_plugin.models import (
+    NSODeviceManagement,
+    NSOFamilyReadState,
+    NSOIntentDeploymentControl,
+    NSOLinkRetirement,
+)
 
 from ._link_adapter import LinkAdapter
 from ._link_case import deadline, make_device, make_instance, manage
-from ._outbox_case import ReceiptAdapter
+from ._outbox_case import ReceiptAdapter, own_route
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
 
@@ -84,11 +90,152 @@ class TestRestoreFencesTheLink(_CascadeFlushMixin, IntentPushResetMixin, Transac
         self.assertTrue(all(sequence > 50_000 for sequence in sequences), sequences)
 
     def test_a_fence_too_far_ahead_fails_closed(self):
-        from django.core.management.base import CommandError
-
         from netbox_nso_plugin.drain import MAX_RESTORE_GAP
 
         self.adapter.heads[999] = {"seq": MAX_RESTORE_GAP * 3, "op": None, "answer": None, "key": None}
         with self.assertRaises(CommandError):
             call_command("nso_intent_restore", stdout=io.StringIO(), stderr=io.StringIO())
         self.assertFalse(NSODeviceManagement.objects.get(pk=self.linked.pk).source_rekey_pending)
+
+
+def _gate(*args, **options):
+    """Run the deployment gate command and return its standard output."""
+    stdout = io.StringIO()
+    call_command("nso_intent_deployment_gate", *args, stdout=stdout, stderr=io.StringIO(), **options)
+    return stdout.getvalue()
+
+
+class _CutoverCase(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
+    """Rows as migration 0050 leaves them: served once with an adapter id, then owing the link again."""
+
+    def setUp(self):
+        super().setUp()
+        self.receipts = ReceiptAdapter()
+        self.adapter = LinkAdapter()
+        self.adapter.fallback = self.receipts
+        self.adapter.install(self)
+        instance = make_instance()
+        self.rows = [manage(make_device("cut", index), instance=instance, name=f"cut-{index}") for index in (1, 2)]
+        for row in self.rows:
+            self.assertEqual(run_link(row.pk, deadline=deadline()).result, link_runner.LinkResult.LINKED)
+            link_runner.request_link(row.pk)
+        self.adapter_ids = {row.pk: self.reload(row).adapter_device_id for row in self.rows}
+
+    @staticmethod
+    def reload(row):
+        return NSODeviceManagement.objects.get(pk=row.pk)
+
+    def assert_owed(self, row):
+        current = self.reload(row)
+        self.assertTrue(current.link_owed, current)
+        self.assertFalse(current.link_ready, current)
+        self.assertEqual(current.adapter_device_id, self.adapter_ids[row.pk])
+
+    def assert_bound(self, row):
+        current = self.reload(row)
+        self.assertTrue(current.link_ready, current)
+        [device] = self.adapter.owned(row.device_id)
+        self.assertEqual(device["id"], current.adapter_device_id)
+        self.assertEqual(self.adapter.links[row.device_id]["key"], {"kind": "management", "management_key": row.pk})
+        self.assertEqual(self.adapter.links[row.device_id]["seq"], self.adapter.heads[row.pk]["seq"])
+
+
+class TestPairedCutoverLinksUnderTheGate(_CutoverCase):
+    def setUp(self):
+        super().setUp()
+        deployment.quiesce(paired_activation=True)
+
+    def assert_paired_gate_holds(self):
+        self.assertTrue(deployment.is_quiesced())
+        self.assertTrue(deployment.is_paired_activation())
+
+    def test_link_serves_every_owed_row_while_the_gate_stays_quiesced(self):
+        """F1: the ordinary runner pauses and store preparation refuses; --link serves every owed row."""
+        first, second = self.rows
+        sent = len(self.adapter.link_requests())
+        self.assertEqual(run_link(first.pk, deadline=deadline()).result, link_runner.LinkResult.PAUSED)
+        self.assertEqual(len(self.adapter.link_requests()), sent)
+        self.assert_owed(first)
+
+        requests_before = len(self.adapter.requests)
+        with self.assertRaisesRegex(CommandError, rf"run --link --device {first.device_id} first"):
+            _gate(prepare_store=True, device_id=first.device_id, scope="static_route")
+        self.assertEqual(len(self.adapter.requests), requests_before, "a refused preparation reached the adapter")
+        self.assertEqual(self.receipts.requests, [])
+
+        output = _gate(link=True)
+
+        for row in self.rows:
+            self.assert_bound(row)
+            self.assertIn(f"Device {row.device_id}: link linked", output)
+        self.assertEqual(len(self.adapter.link_requests()), sent + 2)
+        self.assertIn("Every selected adapter link is served", output)
+        self.assert_paired_gate_holds()
+
+    def test_link_with_a_device_serves_only_that_device(self):
+        """F1: --link --device ID runs the link of the named device and leaves every other row owed."""
+        first, second = self.rows
+
+        output = _gate(link=True, device_id=first.device_id)
+
+        self.assert_bound(first)
+        self.assert_owed(second)
+        self.assertNotIn(f"Device {second.device_id}", output)
+        [put] = self.adapter.link_requests()[-1:]
+        self.assertEqual(put["path"], f"/api/v1/netbox-devices/{first.device_id}/link")
+        self.assert_paired_gate_holds()
+
+    def test_a_refused_link_names_the_device_and_keeps_the_row_owed(self):
+        """F1: a link the adapter refuses fails the command, names the device, and keeps the link owed."""
+        first, second = self.rows
+        self.adapter.refuse_next.append(
+            (409, {"error": {"code": "conflict", "message": "x", "detail": {"reason": "identity_claimed"}}})
+        )
+
+        with self.assertRaisesRegex(CommandError, rf"Devices \[{first.device_id}\] still owe") as raised:
+            _gate(link=True)
+
+        self.assertNotIn(str(second.device_id), str(raised.exception))
+        self.assert_owed(first)
+        self.assertNotEqual(self.reload(first).adapter_link_error, "")
+        self.assert_bound(second)
+        self.assert_paired_gate_holds()
+
+    def test_link_on_a_plain_gate_is_refused(self):
+        """F1: --link is a paired-activation maintenance action; a plain gate refuses it and sends nothing."""
+        NSOIntentDeploymentControl.objects.filter(pk=1).update(paired_activation=False)
+        sent = len(self.adapter.requests)
+
+        with self.assertRaisesRegex(CommandError, "paired-activation gate"):
+            _gate(link=True)
+
+        self.assertEqual(len(self.adapter.requests), sent)
+        for row in self.rows:
+            self.assert_owed(row)
+
+
+class TestPlainVerifyLinksFirst(_CutoverCase):
+    def test_verify_runs_the_owed_link_then_the_static_push_and_resumes(self):
+        """F1: plain --verify --device ID serves the owed link under the gate, then pushes and resumes."""
+        from netbox_nso_plugin import drain
+
+        row = self.rows[0]
+        self.assertEqual(run_link(row.pk, deadline=deadline()).result, link_runner.LinkResult.LINKED)
+        own_route(self.reload(row), "198.18.60.0/24", "198.18.0.1")
+        self.assertEqual(drain.drain_key(row.device_id, "static_route"), drain.SUCCEEDED)
+        link_runner.request_link(row.pk)
+        self.assert_owed(row)
+        deployment.quiesce()
+        mark = len(self.adapter.requests)
+
+        output = _gate(verify=True, device_id=row.device_id)
+
+        self.assert_bound(row)
+        sent = [(request["method"], request["path"]) for request in self.adapter.requests[mark:]]
+        link_put = ("PUT", f"/api/v1/netbox-devices/{row.device_id}/link")
+        static_put = ("PUT", f"/api/v1/devices/{self.adapter_ids[row.pk]}/static-route-intent")
+        self.assertIn(link_put, sent)
+        self.assertIn(static_put, sent)
+        self.assertLess(sent.index(link_put), sent.index(static_put), sent)
+        self.assertIn("Deployment verification passed", output)
+        self.assertFalse(deployment.is_quiesced())

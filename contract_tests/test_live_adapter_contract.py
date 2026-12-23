@@ -179,9 +179,13 @@ def _entry(route_id, generation, **overrides):
     return entry
 
 
+# The control_link_seq each linked contract device answered with; an intent PUT carries it.
+_CONTROL_LINK_SEQ: dict[int, int] = {}
+
+
 def _put_static_routes(client, push_seq, device_id, routes):
-    """Send one production-shaped static-route push with its durable sequence."""
-    with client.push_seq(push_seq):
+    """Send one production-shaped static-route push with its durable and link control sequences."""
+    with client.push_seq(push_seq), client.link_control_seq(_CONTROL_LINK_SEQ[device_id]):
         return client.put_static_route_intent(device_id, routes)
 
 
@@ -238,9 +242,11 @@ def _devices(client, count):
             }
             linked = client.link_device(netbox_device_id, body, link_seq=seq + index)
             made.append((netbox_device_id, linked))
+            _CONTROL_LINK_SEQ[linked["device_id"]] = linked["control_link_seq"]
         yield [linked["device_id"] for _netbox_device_id, linked in made]
     finally:
-        for index, (netbox_device_id, _linked) in enumerate(made):
+        for index, (netbox_device_id, linked) in enumerate(made):
+            _CONTROL_LINK_SEQ.pop(linked["device_id"], None)
             retirement = {
                 "retirement_id": netbox_device_id,
                 "management_key": netbox_device_id,

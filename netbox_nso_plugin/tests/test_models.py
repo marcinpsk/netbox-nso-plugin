@@ -104,6 +104,27 @@ class TestAdapterClientLink(unittest.TestCase):
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
+    def test_an_answer_for_another_sequence_is_refused(self, mock_session_cls, _cfg):
+        """F14: a link or retirement answer must carry the sequence of the request it answers."""
+        from netbox_nso_plugin.adapter_client import AdapterError, link_device, reset_session, unlink_device
+
+        mock_session_cls.return_value = self._session(200, {**_LINKED, "link_seq": 1311})
+        with self.assertRaises(AdapterError) as refused:
+            link_device(42, {}, link_seq=1312)
+        self.assertEqual(refused.exception.code, "invalid_response")
+        reset_session()
+        for answered in (1312, True):
+            with self.subTest(answered=answered):
+                mock_session_cls.return_value = self._session(
+                    200, {"outcome": "retired", "device_id": 5, "link_seq": answered}
+                )
+                reset_session()
+                with self.assertRaises(AdapterError) as refused:
+                    unlink_device(42, {}, link_seq=1313 if answered == 1312 else 1)
+                self.assertEqual(refused.exception.code, "invalid_response")
+
+    @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
+    @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_get_link_fence(self, mock_session_cls, _cfg):
         from netbox_nso_plugin.adapter_client import AdapterError, get_link_fence, reset_session
 

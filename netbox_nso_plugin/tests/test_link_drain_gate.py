@@ -9,21 +9,34 @@ adapter orders the two (api-contract.md, ``X-Link-Control-Seq``).
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import requests
+from django.db import transaction
 from django.test import TransactionTestCase
+from django.urls import reverse
+from users.models import User
 
 from netbox_nso_plugin import drain, link_runner
 from netbox_nso_plugin.link_runner import LinkResult, run_link
-from netbox_nso_plugin.models import NSODeviceManagement
+from netbox_nso_plugin.models import NSODeviceManagement, NSOIntentOutboxEntry
 
 from ._link_adapter import LinkAdapter
 from ._link_case import deadline, make_device, make_instance, manage
-from ._outbox_case import ReceiptAdapter, entries, own_vlan, state_of
+from ._outbox_case import ReceiptAdapter, entries, own_vlan, state_of, without_commit_drain
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
 
 def _vlan_puts(adapter):
     return [request for request in adapter.requests if request["path"].endswith("/vlan-intent")]
+
+
+def _intent_sends(adapter):
+    return [
+        request
+        for request in adapter.requests
+        if request["kind"] != "link" and request["method"] in ("PUT", "POST") and request["path"].endswith("intent")
+    ]
 
 
 class _GateCase(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
@@ -47,11 +60,46 @@ class _GateCase(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
     def drain(self):
         return drain.drain_key(self.device.pk, "vlan")
 
+    def owe(self, **fields):
+        """Make the served, mapped row owe its link again through a link input or a source change."""
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(**fields)
+        self.row.refresh_from_db()
+        self.assertIsNotNone(self.row.adapter_device_id)
+        self.assertFalse(self.row.link_ready)
+        return self.row
+
+    def login(self):
+        user = User.objects.create_superuser(username="linkgate", password="x", email="g@example.invalid")
+        self.client.force_login(user)
+
+    def imported_vlan(self, vid):
+        """An un-owned VLAN overlay of the row, with no outbox work left from the fixture."""
+        from ipam.models import VLAN
+
+        from netbox_nso_plugin.models import NSOVLANState
+
+        with without_commit_drain(), transaction.atomic():
+            vlan = VLAN.objects.create(vid=vid, name=f"gate-v{vid}")
+            state = NSOVLANState.objects.create(management=self.row, vlan=vlan, status="imported")
+        NSOIntentOutboxEntry.objects.all().delete()
+        return state
+
 
 class TestDeliveryWaitsForTheLink(_GateCase):
-    def test_accept_before_the_first_mapping_parks_until_the_link_is_served(self):
-        """U3, interleaving 13: the contribution is kept, not dropped, while the row has no adapter id."""
-        own_vlan(self.row, 10, "first")
+    """Interleavings 12 and 13 on MAPPED rows that owe their link, so a check of the adapter id alone fails them."""
+
+    def accept_parks_until_the_link_is_served(self, **owing):
+        """U3, interleaving 13: the real Accept keeps its contribution until the owed link is served."""
+        self.login()
+        self.link()
+        self.owe(**owing)
+        state = self.imported_vlan(10)
+
+        response = self.client.post(reverse("plugins:netbox_nso_plugin:vlan_accept", kwargs={"pk": state.pk}))
+
+        self.assertEqual(response.status_code, 302)
+        state.refresh_from_db()
+        self.assertEqual(state.status, "in_sync")
         self.assertEqual(len(entries(self.device, "vlan", unconsumed=True)), 1)
         self.assertEqual(self.drain(), drain.NOTHING)
         self.assertEqual(_vlan_puts(self.adapter), [])
@@ -62,11 +110,20 @@ class TestDeliveryWaitsForTheLink(_GateCase):
         [put] = _vlan_puts(self.adapter)
         self.assertEqual(put["path"], f"/api/v1/devices/{row.adapter_device_id}/vlan-intent")
         self.assertEqual(int(put["headers"]["X-Link-Control-Seq"]), row.link_control_seq)
+        self.assertEqual(entries(self.device, "vlan", unconsumed=True), [])
+
+    def test_an_accept_after_a_link_input_edit_parks_until_the_link_is_served(self):
+        """Interleaving 13: the Accept on a row that owes its link after a control edit."""
+        self.accept_parks_until_the_link_is_served(manage_description=True)
+
+    def test_an_accept_after_a_source_rename_parks_until_the_link_is_served(self):
+        """Interleaving 13: the Accept on a row that owes its link after a source rename."""
+        self.accept_parks_until_the_link_is_served(nso_device_name="gate-renamed")
 
     def test_an_owed_control_change_parks_delivery(self):
         """H2: intent formed after an auto_apply edit waits until the adapter holds that control state."""
         self.link()
-        NSODeviceManagement.objects.filter(pk=self.row.pk).update(auto_apply=True)
+        self.owe(auto_apply=True)
         own_vlan(self.row, 11, "owed")
         self.assertEqual(self.drain(), drain.NOTHING)
         self.assertEqual(_vlan_puts(self.adapter), [])
@@ -75,23 +132,142 @@ class TestDeliveryWaitsForTheLink(_GateCase):
         self.assertEqual(self.drain(), drain.SUCCEEDED)
 
     def test_a_fenced_source_parks_delivery(self):
+        """Interleaving 12: a pending source rekey alone parks in-protocol delivery."""
         self.link()
-        NSODeviceManagement.objects.filter(pk=self.row.pk).update(nso_device_name="gate-renamed")
+        self.owe(source_rekey_pending=True)
         own_vlan(self.row, 12, "fenced")
         self.assertEqual(self.drain(), drain.NOTHING)
+        self.assertEqual(_vlan_puts(self.adapter), [])
 
     def test_switching_preparation_parks_while_the_link_is_owed(self):
         """Interleaving 12, direct delivery."""
+        self.link()
+        self.owe(auto_apply=True)
+        sent = len(self.adapter.requests)
         self.assertEqual(drain.drain_key(self.device.pk, "switchport"), drain.PARKED)
-        self.assertEqual([request for request in self.adapter.requests if request["kind"] != "link"], [])
+        self.assertEqual(self.adapter.requests[sent:], [])
 
     def test_a_served_link_kicks_the_parked_delivery_in_a_web_request(self):
+        """W4: a link served in a web request drains the work that the owed link parked."""
+        self.link()
+        self.owe(manage_enabled=True)
         own_vlan(self.row, 13, "kick")
-        from unittest.mock import patch
-
+        self.assertEqual(_vlan_puts(self.adapter), [])
         with patch.object(link_runner, "in_web_request", return_value=True):
             run_link(self.row.pk, deadline=deadline())
         self.assertEqual(len(_vlan_puts(self.adapter)), 1)
+
+
+class TestProducersKeepWorkBeforeTheMapping(_GateCase):
+    """F6: an intent producer keeps the contribution of a row with no adapter mapping yet; delivery waits for the link."""
+
+    def setUp(self):
+        super().setUp()
+        self.login()
+        self.assertIsNone(self.row.adapter_device_id)
+
+    def assert_parked_then_delivered(self, scope, endpoint):
+        self.assertTrue(entries(self.device, scope, unconsumed=True), f"the {scope} contribution was dropped")
+        self.assertEqual(_intent_sends(self.adapter), [])
+
+        row = self.link()
+
+        self.assertEqual(drain.drain_key(self.device.pk, scope), drain.SUCCEEDED)
+        self.assertEqual(
+            [request["path"] for request in _intent_sends(self.adapter)],
+            [f"/api/v1/devices/{row.adapter_device_id}/{endpoint}"],
+        )
+        self.assertEqual(entries(self.device, scope, unconsumed=True), [])
+
+    def test_an_owned_ip_edit(self):
+        """The interface IP edit view schedules the ip scope of every affected managed row."""
+        from dcim.models import Interface
+        from ipam.models import IPAddress
+
+        from netbox_nso_plugin.models import NSOInterfaceIPState
+
+        with without_commit_drain(), transaction.atomic():
+            interface = Interface.objects.create(device=self.device, name="Gi0/1", type="1000base-t")
+            IPAddress.objects.create(address="198.18.30.0/31", assigned_object=interface)
+            state = NSOInterfaceIPState.objects.create(
+                interface=interface, address="198.18.30.0/31", family="ipv4", status="imported"
+            )
+        NSOIntentOutboxEntry.objects.all().delete()
+
+        response = self.client.post(
+            reverse("plugins:netbox_nso_plugin:nsointerfaceipstate_edit", kwargs={"pk": state.pk}),
+            {"address": "198.18.30.2/31"},
+            HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        state.refresh_from_db()
+        self.assertEqual(state.status, "accepted")
+        self.assert_parked_then_delivered("ip", "ip-intent")
+
+    def test_a_shared_route_map_rename(self):
+        """The route map rename schedules the route_policy scope of each attached row."""
+        from django.contrib.contenttypes.models import ContentType
+        from netbox_routing.models import RouteMap
+
+        from netbox_nso_plugin.models import NSORoutePolicyState
+
+        with without_commit_drain(), transaction.atomic():
+            route_map = RouteMap.objects.create(name="RM-GATE-OLD")
+            state = NSORoutePolicyState.objects.create(
+                management=self.row,
+                family="route_map",
+                object_name=route_map.name,
+                content_type=ContentType.objects.get_for_model(RouteMap),
+                object_id=route_map.pk,
+                status="imported",
+            )
+        NSOIntentOutboxEntry.objects.all().delete()
+
+        response = self.client.post(
+            reverse("plugins:netbox_nso_plugin:overlay_field_edit", kwargs={"key": "route_map_name", "pk": state.pk}),
+            {"object_name": "RM-GATE-NEW"},
+        )
+
+        self.assertEqual(response.status_code, 200, response.content)
+        route_map.refresh_from_db()
+        self.assertEqual(route_map.name, "RM-GATE-NEW")
+        self.assert_parked_then_delivered("route_policy", "route-policy-intent")
+
+    def test_a_native_vlan_vid_change(self):
+        """The VLAN change signal schedules the vlan scope of each row that owns the VLAN."""
+        from ipam.models import VLAN
+
+        from netbox_nso_plugin.vlan_reconciler import save_vlan_content
+
+        state = own_vlan(self.row, 30, "vid")
+        NSOIntentOutboxEntry.objects.all().delete()
+        vlan = VLAN.objects.get(pk=state.vlan_id)
+        vlan.vid = 31
+
+        save_vlan_content(vlan, update_fields=("vid",))
+
+        self.assertEqual(VLAN.objects.get(pk=state.vlan_id).vid, 31)
+        self.assert_parked_then_delivered("vlan", "vlan-intent")
+
+    def test_a_routing_bulk_accept(self):
+        """F6: the routing bulk accept keeps its contribution; the overlay save signal also records it, before and after the fix."""
+        from netbox_nso_plugin.models import NSOStaticRouteState
+
+        from ._static_route_case import _fixtures, _own, _route
+
+        with _fixtures():
+            route = _route("10.77.0.0/24", "10.0.0.1", devices=[self.device])
+            state = _own(route, self.row, status="imported")
+        NSOIntentOutboxEntry.objects.all().delete()
+
+        response = self.client.post(
+            reverse("plugins:netbox_nso_plugin:routing_bulk_accept_static_routes", kwargs={"device_pk": self.device.pk})
+        )
+
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(NSOStaticRouteState.objects.get(pk=state.pk).status, "in_sync")
+        self.assert_parked_then_delivered("static_route", "static-route-intent")
 
 
 class TestControlSequence(_GateCase):

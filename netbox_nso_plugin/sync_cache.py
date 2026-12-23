@@ -75,10 +75,10 @@ def refresh_sync_cache(mgmt, adapter_device):
     Writes only changed fields through the lifecycle writer's exact mutation plan.
     Returns the list of fields actually changed (empty if already current).
     """
-    # Fail closed on identity: callers that fetch a single device by the stored id (the device
-    # NSO tab) would otherwise copy a reused id's owner status onto this row — the same wrong
-    # answer the bulk path refuses, arriving through a different door.
-    if not _is_ours(mgmt, adapter_device):
+    from .link_runner import current_adapter_device
+
+    # Fail closed: mirror only the adapter device that serves the row's recorded link (#1930).
+    if current_adapter_device(mgmt, {mgmt.device_id: [adapter_device]}) is None:
         logger.warning(
             "Adapter device %s is not %s — refusing to mirror its state",
             adapter_device.get("id"),
@@ -115,23 +115,6 @@ def refresh_sync_cache(mgmt, adapter_device):
     return update_fields
 
 
-def _row_identity(mgmt) -> tuple:
-    """Return the logical identity of the NSO node this management row owns."""
-    return (mgmt.nso_instance.adapter_instance_id, mgmt.nso_device_name)
-
-
-def _is_ours(mgmt, adapter_device) -> bool:
-    """Report whether *adapter_device* is the same NSO node AND the same NetBox device.
-
-    An adapter row still unlinked (``netbox_device_id`` null) counts as ours — that is the
-    leftover an onboard adopts rather than duplicating.
-    """
-    if (adapter_device.get("nso_instance"), adapter_device.get("nso_device_name")) != _row_identity(mgmt):
-        return False
-    netbox_device_id = adapter_device.get("netbox_device_id")
-    return netbox_device_id is None or netbox_device_id == mgmt.device_id
-
-
 def _snapshot(rows):
     """Fetch one adapter device snapshot for *rows*. Returns ``(rows, by_id, by_owner)``.
 
@@ -141,7 +124,7 @@ def _snapshot(rows):
     """
     from . import adapter_client as client
     from .adapter_client import AdapterError
-    from .link_runner import index_by_owner
+    from .link_runner import index_by_owner, inventory_entry_problem
 
     candidates = list(rows)
     try:
@@ -152,6 +135,10 @@ def _snapshot(rows):
         logger.debug("adapter snapshot unavailable: %s", exc)
         return candidates, None, None
     devices = [device for device in payload if isinstance(device, dict) and device.get("id") is not None]
+    for device in devices:
+        # The orphan pass skips such an entry; the warning names the contract break here, at the boundary.
+        if problem := inventory_entry_problem(device):
+            logger.warning("Adapter inventory entry %s cannot prove an orphan: %s", device.get("id"), problem)
     return candidates, {device["id"]: device for device in devices}, index_by_owner(devices)
 
 

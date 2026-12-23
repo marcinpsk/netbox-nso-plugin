@@ -1606,12 +1606,7 @@ def _on_vlan_change(sender, instance, **kwargs):
             was_owned = sm.is_owned(state.status)
             entry = delivery.delivery_keys()[scope]
             may_deliver = entry.in_protocol or state.management.auto_apply
-            if (
-                was_owned
-                and state.management.adapter_device_id is not None
-                and may_deliver
-                and _converted_writer_owns_content(state.management.device_id, scope)
-            ):
+            if was_owned and may_deliver and _converted_writer_owns_content(state.management.device_id, scope):
                 targets.add((state.management.device_id, scope))
     for key in sorted(targets):
         _schedule_intent_push(key)
@@ -1630,9 +1625,9 @@ def _on_ipam_vlan_pre_delete(sender, instance, **kwargs):
     targets = []
     for state in instance.nso_vlan_states.select_related("management").all():
         mgmt = state.management
-        if mgmt.adapter_device_id is not None and _converted_writer_owns_content(mgmt.device_id, "vlan"):
-            targets.append((mgmt.device_id, mgmt.adapter_device_id))
-    for device_id, adapter_device_id in targets:
+        if _converted_writer_owns_content(mgmt.device_id, "vlan"):
+            targets.append(mgmt.device_id)
+    for device_id in targets:
         _schedule_intent_push((device_id, "vlan"))
 
 

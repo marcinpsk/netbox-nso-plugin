@@ -14,12 +14,17 @@ LINK_SEQUENCE = "nso_link_seq"
 MANAGEMENT_TABLE = "netbox_nso_plugin_nsodevicemanagement"
 INSTANCE_TABLE = "netbox_nso_plugin_nsoinstance"
 RETIREMENT_TABLE = "netbox_nso_plugin_nsolinkretirement"
+TOMBSTONE_TABLE = "netbox_nso_plugin_nsoprovisiontombstone"
 
 TRIGGERS_SQL = f"""
 CREATE FUNCTION nso_link_demand_guard() RETURNS trigger AS $$
 BEGIN
     IF (NEW.device_id, NEW.nso_instance_id, NEW.nso_device_name)
         IS DISTINCT FROM (OLD.device_id, OLD.nso_instance_id, OLD.nso_device_name) THEN
+        IF OLD.onboard_status <> '' THEN
+            RAISE EXCEPTION 'management row % is provisioning; its device and source may not change', OLD.id
+                USING ERRCODE = 'check_violation';
+        END IF;
         NEW.source_rekey_pending := TRUE;
     END IF;
     IF (NEW.device_id, NEW.nso_instance_id, NEW.nso_device_name, NEW.manage_description,
@@ -86,6 +91,12 @@ BEGIN
         IF EXISTS (SELECT 1 FROM {MANAGEMENT_TABLE} WHERE nso_instance_id = OLD.id) THEN
             RAISE EXCEPTION 'NSO instance % has management rows; its adapter instance id may not change', OLD.id
                 USING ERRCODE = 'check_violation';
+        END IF;
+        IF EXISTS (
+            SELECT 1 FROM {TOMBSTONE_TABLE} WHERE state = 'open' AND nso_instance = OLD.adapter_instance_id
+        ) THEN
+            RAISE EXCEPTION 'NSO instance % has an open provision attempt; its adapter instance id may not change',
+                OLD.id USING ERRCODE = 'check_violation';
         END IF;
     END IF;
     RETURN NEW;

@@ -249,3 +249,47 @@ class TestProvisioningEdits(TestCase):
         row = manage(make_device("prov", 3), instance=make_instance())
         row.nso_device_name = "renamed"
         row.full_clean()
+
+    def test_the_database_refuses_a_source_edit_while_provisioning(self):
+        """F4: the provision identity holds also for a writer that skips validation (save, queryset update)."""
+        instance = make_instance()
+        other = make_instance("other")
+        for status in ("provisioning", "provision_failed"):
+            row = manage(make_device(f"prov-db-{status}"), instance=instance, onboard_status=status)
+            edits = {
+                "nso_device_name": "renamed",
+                "nso_instance": other,
+                "device": make_device(f"prov-db-{status}", 2),
+            }
+            for field, value in edits.items():
+                with self.subTest(status=status, field=field):
+                    with self.assertRaises(IntegrityError), transaction.atomic():
+                        NSODeviceManagement.objects.filter(pk=row.pk).update(**{field: value})
+                    stored = NSODeviceManagement.objects.get(pk=row.pk)
+                    setattr(stored, field, value)
+                    with self.assertRaises(IntegrityError), transaction.atomic():
+                        stored.save(update_fields=[field])
+            self.assertEqual(NSODeviceManagement.objects.get(pk=row.pk).nso_device_name, row.nso_device_name)
+
+
+class TestOpenProvisionFreezesTheInstanceId(TestCase):
+    """F3: an open provision attempt keeps the adapter instance id it was submitted with."""
+
+    def test_the_trigger_refuses_an_instance_with_an_open_attempt(self):
+        from netbox_nso_plugin.models import NSOProvisionTombstone
+
+        instance = make_instance("attempt")
+        NSOProvisionTombstone.objects.create(
+            netbox_device_id=make_device("att").pk,
+            nso_instance="attempt",
+            nso_device_name="att-1",
+            canonical_request={},
+        )
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            NSOInstance.objects.filter(pk=instance.pk).update(adapter_instance_id="corrected")
+        instance.adapter_instance_id = "corrected"
+        with self.assertRaises(ValidationError) as refused:
+            instance.full_clean()
+        self.assertIn("provision is in progress", str(refused.exception))
+        NSOProvisionTombstone.objects.update(state="closed")
+        NSOInstance.objects.filter(pk=instance.pk).update(adapter_instance_id="corrected")

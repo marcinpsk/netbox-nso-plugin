@@ -187,6 +187,25 @@ and `--verify --device ID` sends one no-deletion static push before resume. A fa
 Resume the paired adapter admissions only after both components pass their cutover gates.
 Local HTTP-double tests do not establish live NSO acceptance.
 
+### Adapter link cutover
+
+The adapter link job installs as a paired cutover of the plugin and the adapter. Its migration
+makes every management row owe its link. While the gate is quiesced, the ordinary link runner
+waits, and the drain, Apply and store preparation wait for the link. Use this order:
+
+1. On the old code, run `nso_intent_deployment_gate --prepare`. Stop the adapter admissions as above.
+2. Install the plugin and the adapter code together, and run the plugin migrations.
+3. Run `nso_intent_deployment_gate --prepare --paired-activation`.
+4. Run `nso_intent_deployment_gate --link`. It runs the link of every row that owes one, under
+   the gate, and names each device whose link did not complete. Fix the cause and run it again;
+   `--link --device ID` runs one device.
+5. Import and accept routers, and run `--prepare-store` for each active stream, as above.
+6. Run the probes and `--verify`. Then resume the adapter admissions.
+
+A link admits an adapter sync job. The adapter admits it also while its Apply, removal,
+cadence, sweeper and reclaimer admissions are stopped; the sync runs when the adapter workers run.
+A plain `--verify --device ID` runs the link of that device first when it owes one.
+
 Terminal Apply history has a 30-day minimum retention period.
 `nso_prune_apply_ledger --batch-size 100` is a dry run.
 Add `--execute` to delete eligible history. A daily NetBox system job uses the same

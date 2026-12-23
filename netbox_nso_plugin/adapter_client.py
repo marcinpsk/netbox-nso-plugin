@@ -960,12 +960,14 @@ def _positive_int(value) -> bool:
     return type(value) is int and value > 0
 
 
-def _validated_link(answer) -> dict:
-    """Validate one link answer, or refuse it as an invalid response."""
+def _validated_link(answer, link_seq: int) -> dict:
+    """Validate one link answer for the request sent under *link_seq*, or refuse it as an invalid response."""
     answer = _document(answer, "link response")
     integers = ("device_id", "source_epoch", "link_seq", "sync_job_id")
     if not all(_positive_int(answer.get(name)) for name in integers):
         raise AdapterError("Adapter returned a malformed link response.", code="invalid_response")
+    if answer["link_seq"] != link_seq:
+        raise AdapterError("Adapter answered a link request with another link sequence.", code="invalid_response")
     if type(answer.get("control_link_seq")) is not int or answer["control_link_seq"] < 0:
         raise AdapterError("Adapter returned a malformed link control sequence.", code="invalid_response")
     if not all(type(answer.get(name)) is bool for name in _LINK_FLAGS):
@@ -975,24 +977,26 @@ def _validated_link(answer) -> dict:
 
 def link_device(netbox_device_id: int, body: dict, *, link_seq: int) -> dict:
     """PUT /api/v1/netbox-devices/{N}/link: bind one management row and replace its control (#1930)."""
+    link_seq = int(link_seq)
     answer = _request(
         "PUT",
         f"/api/v1/netbox-devices/{int(netbox_device_id)}/link",
         json=body,
-        extra_headers={"X-Link-Seq": str(int(link_seq))},
+        extra_headers={"X-Link-Seq": str(link_seq)},
         timeout=(_CONNECT_TIMEOUT, LINK_REQUEST_TIMEOUT),
     )
-    return _validated_link(answer)
+    return _validated_link(answer, link_seq)
 
 
 def unlink_device(netbox_device_id: int, body: dict, *, link_seq: int) -> dict:
     """DELETE /api/v1/netbox-devices/{N}/link: retire the adapter device of N by compare-and-set (#1930)."""
+    link_seq = int(link_seq)
     answer = _document(
         _request(
             "DELETE",
             f"/api/v1/netbox-devices/{int(netbox_device_id)}/link",
             json=body,
-            extra_headers={"X-Link-Seq": str(int(link_seq))},
+            extra_headers={"X-Link-Seq": str(link_seq)},
             timeout=(_CONNECT_TIMEOUT, LINK_REQUEST_TIMEOUT),
         ),
         "retirement response",
@@ -1001,6 +1005,7 @@ def unlink_device(netbox_device_id: int, body: dict, *, link_seq: int) -> dict:
     if (
         answer.get("outcome") not in {"retired", "superseded"}
         or not _positive_int(answer.get("link_seq"))
+        or answer["link_seq"] != link_seq
         or (device_id is not None and not _positive_int(device_id))
     ):
         raise AdapterError("Adapter returned a malformed retirement response.", code="invalid_response")

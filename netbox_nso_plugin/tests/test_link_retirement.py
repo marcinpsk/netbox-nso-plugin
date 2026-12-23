@@ -32,6 +32,12 @@ def _reload(row):
     return NSODeviceManagement.objects.get(pk=row.pk)
 
 
+def _journal(device_id):
+    from extras.models import JournalEntry
+
+    return list(JournalEntry.objects.filter(assigned_object_id=device_id).order_by("pk"))
+
+
 class _LinkPassCase(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
     def setUp(self):
         super().setUp()
@@ -150,6 +156,8 @@ class TestManagementRetirement(_LinkPassCase):
         self.assertEqual(
             self.adapter.links[self.device.pk]["key"], {"kind": "management", "management_key": successor.pk}
         )
+        [entry] = _journal(self.device.pk)
+        self.assertIn("may already have offboarded", entry.comments)
 
     def test_a_retirement_of_a_never_bound_device_is_superseded(self):
         """Interleaving 2, superseded: the key that holds N is not the row's, so nothing is deleted."""
@@ -158,6 +166,19 @@ class TestManagementRetirement(_LinkPassCase):
         [retirement] = NSOLinkRetirement.objects.filter(management_key=late.pk)
         run = link_runner.run_retirement(retirement.pk, deadline=deadline())
         self.assertEqual((run.complete, run.outcome), (True, "superseded"))
+        [entry] = _journal(late.device_id)
+        self.assertIn("offboarded nothing", entry.comments)
+
+    def test_a_retired_link_without_a_device_says_nothing_was_offboarded(self):
+        """F10: the adapter answers retired with no device id when the owner is already gone."""
+        for device in self.adapter.owned(self.device.pk):
+            del self.adapter.devices[device["id"]]
+        NSODeviceManagement.objects.get(pk=self.row.pk).delete()
+        tick()
+        self.assertFalse(NSOLinkRetirement.objects.exists())
+        [entry] = _journal(self.device.pk)
+        self.assertIn("nothing was offboarded", entry.comments)
+        self.assertNotIn("None", entry.comments)
 
 
 class TestOrphanPass(_LinkPassCase):
@@ -185,33 +206,92 @@ class TestOrphanPass(_LinkPassCase):
         self.assertIsNone(retire["body"]["management_key"])
         self.assertEqual(retire["body"]["expected_keys"], [{"kind": "management", "management_key": 999}])
 
+    def test_a_lost_offboard_answer_stays_journaled_when_the_retry_is_stale(self):
+        """F10: the orphan offboard committed but its answer was lost; a newer bind makes the retry stale."""
+        owner = make_device("orph", 6)
+        self.adapter.add_device(
+            netbox_device_id=owner.pk,
+            nso_instance="inst",
+            nso_device_name="lost-answer",
+            key={"kind": "management", "management_key": 998},
+            seq=1,
+        )
+        self.adapter.drop_retirement_response_once = True
+        tick()
+        self.assertEqual(self.adapter.owned(owner.pk), [], "the first retirement did not offboard")
+        self.assertTrue(NSOLinkRetirement.objects.filter(netbox_device_id=owner.pk).exists())
+        row = manage(owner, instance=self.instance, name="lost-answer")
+        self.assertEqual(run_link(row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        NSOLinkRetirement.objects.update(retry_at=None)
+        tick()
+        self.assertFalse(NSOLinkRetirement.objects.exists())
+        [entry] = _journal(owner.pk)
+        self.assertIn("may already have offboarded", entry.comments)
+
     def test_a_pre_v2_device_with_no_key_is_retired(self):
         orphan_owner = 777001
         self.adapter.add_device(netbox_device_id=orphan_owner, nso_instance="inst", nso_device_name="pre-v2")
         tick()
         self.assertEqual(self.adapter.owned(orphan_owner), [])
 
-    def test_the_valve_skips_the_pass_for_a_populated_instance_without_rows(self):
+    def served_rows(self, count, tag):
+        rows = [
+            manage(make_device(tag, index), instance=self.instance, name=f"{tag}-{index}") for index in range(count)
+        ]
+        for row in rows:
+            run_link(row.pk, deadline=deadline())
+        return rows
+
+    def test_the_valve_skips_only_a_populated_instance_without_rows(self):
+        """F9: an instance with no management row keeps its devices; other instances still collect."""
         self.adapter.add_device(netbox_device_id=777002, nso_instance="unmanaged-inst", nso_device_name="x")
         self.adapter.add_device(netbox_device_id=777003, nso_instance="inst", nso_device_name="y")
         with self.assertLogs("netbox_nso_plugin.link_runner", level="WARNING") as logs:
             tick()
-        self.assertTrue(any("skipped the orphan pass" in line for line in logs.output))
+        self.assertTrue(any("unmanaged-inst" in line and "no management row" in line for line in logs.output))
         self.assertEqual(len(self.adapter.owned(777002)), 1)
-        self.assertEqual(len(self.adapter.owned(777003)), 1)
-        self.assertFalse(NSOLinkRetirement.objects.exists())
+        self.assertEqual(self.adapter.owned(777003), [], "the managed instance's orphan was not collected")
 
-    def test_the_valve_caps_orphan_retirements_per_pass(self):
-        owners = [778000 + index for index in range(link_runner.MAX_ORPHAN_RETIREMENTS_PER_RUN + 3)]
+    def test_the_valve_retires_at_most_half_of_an_instance_per_pass(self):
+        """F9: one surviving row and ten orphans on an instance lose at most half the inventory per pass."""
+        owners = [778000 + index for index in range(10)]
         for owner in owners:
             self.adapter.add_device(netbox_device_id=owner, nso_instance="inst", nso_device_name=f"o{owner}")
-        tick()
-        remaining = [owner for owner in owners if self.adapter.owned(owner)]
-        self.assertEqual(len(remaining), 3)
-        # The pass decided only its cap: no orphan retirement waits for a later pass.
-        self.assertFalse(NSOLinkRetirement.objects.exists())
-        tick()
+        with self.assertLogs("netbox_nso_plugin.link_runner", level="WARNING") as logs:
+            tick()
+        self.assertEqual(len([owner for owner in owners if not self.adapter.owned(owner)]), 5)
+        self.assertTrue(any("held back orphan" in line for line in logs.output))
+        self.assertFalse(NSOLinkRetirement.objects.exists(), "the pass decided more than it retired")
+        for _pass in range(4):
+            tick()
         self.assertEqual([owner for owner in owners if self.adapter.owned(owner)], [])
+
+    def test_the_valve_caps_orphan_retirements_per_pass(self):
+        """F9: a large instance still retires at most the absolute cap per pass."""
+        self.served_rows(9, "cap")
+        owners = [779000 + index for index in range(link_runner.MAX_ORPHAN_RETIREMENTS_PER_RUN + 10)]
+        for owner in owners:
+            self.adapter.add_device(netbox_device_id=owner, nso_instance="inst", nso_device_name=f"c{owner}")
+        tick()
+        self.assertEqual(
+            len([owner for owner in owners if not self.adapter.owned(owner)]),
+            link_runner.MAX_ORPHAN_RETIREMENTS_PER_RUN,
+        )
+        self.assertFalse(NSOLinkRetirement.objects.exists(), "the pass decided more than it retired")
+
+    def test_a_malformed_inventory_entry_proves_no_orphan(self):
+        """F9: an entry without an NSO instance or a link key fails closed at the boundary."""
+        missing_key = self.adapter.add_device(netbox_device_id=777010, nso_instance="inst", nso_device_name="k")
+        missing_instance = self.adapter.add_device(netbox_device_id=777011, nso_instance="inst", nso_device_name="i")
+        self.adapter.drop_fields = {missing_key: {"link_key"}, missing_instance: {"nso_instance"}}
+        with self.assertLogs("netbox_nso_plugin", level="WARNING") as logs:
+            tick()
+            tick()
+        self.assertEqual(len(self.adapter.owned(777010)), 1)
+        self.assertEqual(len(self.adapter.owned(777011)), 1)
+        self.assertFalse(NSOLinkRetirement.objects.exists())
+        self.assertTrue(any("no link key" in line for line in logs.output))
+        self.assertTrue(any("no NSO instance" in line for line in logs.output))
 
     def test_an_open_provision_attempt_shields_its_device(self):
         """Interleaving 21 and rule D: only an open tombstone excludes N."""
@@ -236,7 +316,9 @@ class TestOrphanPass(_LinkPassCase):
                 self.adapter.add_device(
                     netbox_device_id=device.pk, nso_instance="inst", nso_device_name=f"seed-{refused}", key=key, seq=1
                 )
-                link_runner._write_orphan_retirements(link_runner.index_by_owner(self.adapter.inventory()))
+                link_runner._write_orphan_retirements(
+                    link_runner.index_by_owner(self.adapter.inventory()), deadline=deadline()
+                )
                 [retirement] = NSOLinkRetirement.objects.filter(netbox_device_id=device.pk)
                 row = manage(device, instance=self.instance, name=f"seed-{refused}")
                 if refused:

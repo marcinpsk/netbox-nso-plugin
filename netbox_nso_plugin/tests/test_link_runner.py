@@ -282,6 +282,58 @@ class TestRecord(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
         row = _reload(self.row)
         self.assertEqual((row.link_served, row.link_requested), (2, 2))
 
+    def test_a_failure_answered_after_newer_demand_records_no_error_and_no_backoff(self):
+        """F13: a corrective edit during a failing request stays eligible at once; the old failure shows nothing."""
+        self.adapter.refuse_next.append((422, {"error": {"code": "validation_error", "message": "bad address"}}))
+        gate, worker = self._held_attempt()
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(auto_apply=True)
+        gate.release.set()
+        run = worker.wait_result()
+        self.assertEqual((run.result, run.recorded), (LinkResult.REFUSED, True))
+        row = _reload(self.row)
+        self.assertEqual(row.adapter_link_error, "")
+        self.assertIsNone(row.link_retry_at)
+        self.assertTrue(row.link_owed)
+        self.assertEqual(run_link(self.row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        self.assertTrue(_reload(self.row).link_ready)
+
+    def test_an_answer_for_another_sequence_keeps_the_work_owed(self):
+        """F14: a success document that names another link sequence is invalid; nothing is recorded."""
+        answer = {
+            "device_id": 77,
+            "source_epoch": 1,
+            "link_seq": 1,
+            "control_link_seq": 3,
+            "created": True,
+            "rebound": False,
+            "identity_changed": True,
+            "sync_job_id": 5,
+        }
+        self.adapter.refuse_next.append((200, answer))
+        run = run_link(self.row.pk, deadline=deadline())
+        self.assertNotEqual(run.result, LinkResult.LINKED)
+        row = _reload(self.row)
+        self.assertTrue(row.link_owed)
+        self.assertIsNone(row.adapter_device_id)
+        self.assertEqual(row.link_served, 0)
+
+    def test_a_replayed_rekey_frees_the_identity_it_left(self):
+        """F13: a lost A-to-B rekey answered again as a no-op still frees A for the row that waits for it."""
+        run_link(self.row.pk, deadline=deadline())
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(nso_device_name="rec-node-b")
+        waiting = manage(make_device("rec", 2), instance=self.instance, name="rec-node")
+        self.assertEqual(run_link(waiting.pk, deadline=deadline()).result, LinkResult.REFUSED)
+        self.assertIsNotNone(_reload(waiting).link_retry_at)
+        self.adapter.drop_response_once = True
+        self.assertEqual(run_link(self.row.pk, deadline=deadline()).result, LinkResult.UNCERTAIN)
+        expire_backoff(self.row)
+
+        replay = run_link(self.row.pk, deadline=deadline())
+
+        self.assertEqual(replay.result, LinkResult.LINKED)
+        self.assertIsNone(_reload(waiting).link_retry_at, "the freed identity kept the waiting row's backoff")
+        self.assertEqual(run_link(waiting.pk, deadline=deadline()).result, LinkResult.LINKED)
+
     def test_a_binding_change_during_the_request_writes_no_mapping_and_no_banner(self):
         """Acceptance 1: a superseded result records nothing but the claim release."""
         gate, worker = self._held_attempt()
@@ -326,16 +378,30 @@ class TestRecord(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
         self.assertEqual(row.adapter_link_error, "")
 
     def test_a_failure_whose_record_fails_stays_owed_without_a_banner(self):
-        """Interleaving 17, the failure half."""
+        """Interleaving 17, the failure half, through a real record-write failure (F15: the reason stays)."""
+        from ._outbox_case import HeldRowLock
+
         self.adapter.refuse_next.append(
-            (409, {"error": {"code": "conflict", "message": "x", "detail": {"reason": "retry"}}})
+            (409, {"error": {"code": "conflict", "message": "x", "detail": {"reason": "identity_claimed"}}})
         )
-        with patch.object(link_runner, "_record", side_effect=DatabaseError("record lost")):
-            run = run_link(self.row.pk, deadline=deadline())
-        self.assertEqual(run, link_runner.LinkRun(LinkResult.FAILED, False))
+        gate = Gate()
+        self.adapter.before_apply = gate
+
+        def attempt():
+            with connection.cursor() as cursor:
+                cursor.execute("SET lock_timeout = '300ms'")
+            return run_link(self.row.pk, deadline=deadline())
+
+        worker = Worker(attempt).start()
+        assert gate.entered.wait(10), "the attempt never reached the adapter"
+        with HeldRowLock(self.row):
+            gate.release.set()
+            run = worker.wait_result()
+        self.assertEqual(run, link_runner.LinkRun(LinkResult.REFUSED, False, link_runner._MESSAGES["identity_claimed"]))
         row = _reload(self.row)
         self.assertTrue(row.link_owed)
         self.assertEqual(row.adapter_link_error, "")
+        self.assertIsNone(row.link_retry_at)
 
     def test_the_record_lock_wait_failing_leaves_the_claim_to_expire(self):
         """D1 through a real lock wait: the record cannot take the row, so nothing is written."""

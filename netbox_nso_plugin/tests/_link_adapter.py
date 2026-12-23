@@ -57,6 +57,12 @@ class LinkAdapter:
         self.fallback = None
         #: Keep provision jobs running until ``complete_provision`` maps them.
         self.hold_provisions = False
+        #: Inventory fields to leave out per adapter device id (a malformed listing).
+        self.drop_fields: dict[int, set[str]] = {}
+        #: NetBox device ids whose retirements answer 409 device_busy.
+        self.busy_retirements: set[int] = set()
+        #: Apply the next retirement, then lose its response.
+        self.drop_retirement_response_once = False
 
     # ── Seeding ─────────────────────────────────────────────────────────────
 
@@ -93,20 +99,28 @@ class LinkAdapter:
         for device in sorted(self.devices.values(), key=lambda row: row["id"]):
             link = self.links.get(device["netbox_device_id"]) if device["netbox_device_id"] is not None else None
             rows.append(
-                {
-                    "id": device["id"],
-                    "nso_instance": device["nso_instance"],
-                    "nso_device_name": device["nso_device_name"],
-                    "netbox_device_id": device["netbox_device_id"],
-                    "source_epoch": device["source_epoch"],
-                    "mapping_status": "mapped",
-                    "last_sync_at": None,
-                    "last_sync_status": "",
-                    "degraded_surfaces": None,
-                    "link_key": link["key"] if link else None,
-                }
+                self._without_dropped(
+                    device["id"],
+                    {
+                        "id": device["id"],
+                        "nso_instance": device["nso_instance"],
+                        "nso_device_name": device["nso_device_name"],
+                        "netbox_device_id": device["netbox_device_id"],
+                        "source_epoch": device["source_epoch"],
+                        "mapping_status": "mapped",
+                        "last_sync_at": None,
+                        "last_sync_status": "",
+                        "degraded_surfaces": None,
+                        "link_key": link["key"] if link else None,
+                    },
+                )
             )
         return rows
+
+    def _without_dropped(self, device_id, row: dict) -> dict:
+        """Leave out the fields a test removed from this device's listing (a malformed inventory)."""
+        dropped = self.drop_fields.get(device_id, set())
+        return {key: value for key, value in row.items() if key not in dropped}
 
     # ── Transport ───────────────────────────────────────────────────────────
 
@@ -173,6 +187,11 @@ class LinkAdapter:
                 return make_response(404, {"error": {"code": "not_found", "message": "unknown attempt"}})
             return make_response(200, {key: value for key, value in stored.items() if not key.startswith("_")})
         device = _DEVICE_URL.search(path)
+        if method == "GET" and device:
+            listed = [row for row in self.inventory() if row["id"] == int(device.group(1))]
+            if not listed:
+                return make_response(404, {"error": {"code": "not_found", "message": "unknown device"}})
+            return make_response(200, listed[0])
         if method == "DELETE" and device:
             self.devices.pop(int(device.group(1)), None)
             return make_response(204, None)
@@ -316,6 +335,8 @@ class LinkAdapter:
         )
 
     def _retire(self, netbox_device_id, seq, body):
+        if netbox_device_id in self.busy_retirements:
+            return _conflict("device_busy")
         management_key = body["management_key"]
         op = ("retire", body["retirement_id"])
         head = self.heads.get(management_key) if management_key is not None else None
@@ -336,6 +357,9 @@ class LinkAdapter:
                 self._advance(self.heads, management_key, seq, op, answer)
             fence = self._advance(self.links, netbox_device_id, seq, op, answer)
             fence["key"] = None
+            if self.drop_retirement_response_once:
+                self.drop_retirement_response_once = False
+                raise requests.exceptions.ConnectionError("the retirement committed but its response was lost")
             return self._stored(answer)
         answer = (200, {"outcome": "superseded", "device_id": None, "link_seq": seq})
         if management_key is not None:

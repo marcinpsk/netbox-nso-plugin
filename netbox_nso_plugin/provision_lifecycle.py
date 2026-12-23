@@ -240,7 +240,11 @@ def _poll_open_attempt(tombstone) -> bool:
             raise
         return _age_out_unknown_attempt(tombstone)
 
+    from .apply_state import lock_device_intent_transaction
+
     with transaction.atomic():
+        # Rule A (#1930): L4 before the tombstone row; netbox_device_id never changes, so the unlocked read is exact.
+        lock_device_intent_transaction(tombstone.netbox_device_id)
         locked = NSOProvisionTombstone.objects.select_for_update().get(provision_attempt_id=provision_attempt_id)
         if locked.state != "open":
             return True
