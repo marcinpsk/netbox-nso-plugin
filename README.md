@@ -198,7 +198,10 @@ waits, and the drain, Apply and store preparation wait for the link. Use this or
 3. Run `nso_intent_deployment_gate --prepare --paired-activation`.
 4. Run `nso_intent_deployment_gate --link`. It runs the link of every row that owes one, under
    the gate, and names each device whose link did not complete. Fix the cause and run it again;
-   `--link --device ID` runs one device.
+   each run retries at once, like Retry. `--link --device ID` runs one device. A row that is
+   provisioning or whose provision failed cannot change under the gate: the run names it as
+   waiting for its provision and does not fail on it. After the gate opens, a provision that
+   completes links its row; delete a row whose provision failed and provision it again.
 5. Import and accept routers, and run `--prepare-store` for each active stream, as above.
 6. Run the probes and `--verify`. Then resume the adapter admissions.
 

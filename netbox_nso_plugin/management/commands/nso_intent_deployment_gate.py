@@ -286,18 +286,26 @@ class Command(BaseCommand):
             rows = rows.filter(device_id=device_id)
             if not rows.exists():
                 raise CommandError(f"No NSO-managed device exists for id {device_id}")
+        attempted = set()
         with maintenance_gate(), gate_bypass():
             for pk, owner in list(rows.filter(LINK_OWED).values_list("pk", "device_id")):
                 run = _run_owed_link(pk)
+                attempted.add(pk)
                 self.stdout.write(f"Device {owner}: link {run.result}" + (f" ({run.message})" if run.message else ""))
         unready = [row for row in rows if not row.link_ready]
-        if unready:
-            details = "; ".join(f"{row.device_id} ({_unready_reason(row)})" for row in unready)
+        # A provision cannot finish under the gate; the fleet run names it and does not fail on it.
+        failed = [row for row in unready if device_id is not None or row.pk in attempted]
+        for row in unready:
+            if row not in failed:
+                state = "waiting for its provision" if row.onboard_status else "not linked"
+                self.stdout.write(f"Device {row.device_id}: {state} ({_unready_reason(row)})")
+        if failed:
+            details = "; ".join(f"{row.device_id} ({_unready_reason(row)})" for row in failed)
             raise CommandError(
-                f"Devices {[row.device_id for row in unready]} still owe or wait for their adapter link: {details}. "
+                f"Devices {[row.device_id for row in failed]} still owe or wait for their adapter link: {details}. "
                 "Fix the cause and run --link again"
             )
-        self.stdout.write("Every selected adapter link is served; normal work stays quiesced")
+        self.stdout.write("Every owed adapter link is served; normal work stays quiesced")
 
     def _maintenance(self, options):
         from netbox_nso_plugin.deployment_probe import maintenance_gate, read_bgp

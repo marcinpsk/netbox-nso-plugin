@@ -260,7 +260,7 @@ class TestOrphanPass(_LinkPassCase):
         with self.assertLogs("netbox_nso_plugin.link_runner", level="WARNING") as logs:
             tick()
         self.assertEqual(len([owner for owner in owners if not self.adapter.owned(owner)]), 5)
-        self.assertTrue(any("held back orphan" in line for line in logs.output))
+        self.assertTrue(any("held back" in line and "'inst'" in line for line in logs.output))
         self.assertFalse(NSOLinkRetirement.objects.exists(), "the pass decided more than it retired")
         for _pass in range(4):
             tick()
@@ -296,6 +296,27 @@ class TestOrphanPass(_LinkPassCase):
     def test_pending_orphan_retirements_count_against_half_the_instance(self):
         """Round 2, finding 1: orphans whose sends lag never pass half of the instance over two passes."""
         self.assertEqual(self.lagging_orphans(6), 3)
+
+    def test_busy_orphans_of_one_instance_do_not_hold_back_another_instance(self):
+        """Round 3, finding 2: pending orphan retirements count per instance, never across instances."""
+        held_owners = [883000 + index for index in range(20)]
+        for owner in held_owners:
+            self.adapter.add_device(netbox_device_id=owner, nso_instance="inst", nso_device_name=f"held{owner}")
+        self.adapter.busy_retirements = set(held_owners)
+        tick()
+        self.assertEqual(NSOLinkRetirement.objects.filter(nso_instance="inst").count(), 10)
+
+        other = make_instance("inst-b")
+        self.adapter.instances.add("inst-b")
+        anchor_b = manage(make_device("orph-b", 1), instance=other, name="anchor-b")
+        run_link(anchor_b.pk, deadline=deadline())
+        self.adapter.add_device(netbox_device_id=884000, nso_instance="inst-b", nso_device_name="lost-b")
+        with self.assertLogs("netbox_nso_plugin.link_runner", level="WARNING") as logs:
+            tick()
+
+        self.assertEqual(self.adapter.owned(884000), [], "the other instance's orphan was held back")
+        self.assertEqual(NSOLinkRetirement.objects.filter(nso_instance="inst").count(), 10)
+        self.assertTrue(any("held back" in line and "'inst'" in line for line in logs.output), logs.output)
 
     def test_a_malformed_inventory_entry_proves_no_orphan(self):
         """F9: an entry without an NSO instance or a link key fails closed at the boundary."""

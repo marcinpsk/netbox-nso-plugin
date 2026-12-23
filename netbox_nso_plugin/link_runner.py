@@ -51,8 +51,10 @@ LINK_REFUSAL_RETRY = datetime.timedelta(minutes=30)
 LINK_TRANSIENT_RETRY = datetime.timedelta(minutes=1)
 MAX_LINK_RUNS_PER_RUN = 10
 MAX_RETIREMENTS_PER_RUN = 10
-#: The mass-offboard valve: at most this many orphan retirements are pending at one time.
+#: The mass-offboard valve: at most this many orphan retirements are pending on one NSO instance.
 MAX_PENDING_ORPHAN_RETIREMENTS = 10
+#: At most this many orphan retirements are written in one pass, over all instances.
+MAX_ORPHAN_WRITES_PER_PASS = 10
 _ADDRESS_ATTEMPTS = 3
 _NEVER = datetime.datetime.min.replace(tzinfo=datetime.UTC)
 _REFUSAL_REASONS = frozenset({"identity_claimed", "identity_leftover"})
@@ -814,14 +816,14 @@ def _write_orphan_retirements(devices_by_owner: dict, *, deadline: float) -> int
     managed_instances = set(
         NSOInstance.objects.filter(managed_devices__isnull=False).values_list("adapter_instance_id", flat=True)
     )
-    # The valve bounds the pending retirements, so sends that lag behind cannot let later passes add more.
+    # The valve bounds the pending retirements per instance, so lagging sends cannot let later passes add more.
     pending = collections.Counter(
         NSOLinkRetirement.objects.filter(management_key__isnull=True).values_list("nso_instance", flat=True)
     )
     caps = {
-        instance: cap - pending[instance] for instance, cap in _orphan_caps(devices_by_owner, managed_instances).items()
+        instance: min(half, MAX_PENDING_ORPHAN_RETIREMENTS) - pending[instance]
+        for instance, half in _orphan_caps(devices_by_owner, managed_instances).items()
     }
-    left = MAX_PENDING_ORPHAN_RETIREMENTS - sum(pending.values())
     excluded = (
         set(NSODeviceManagement.objects.values_list("device_id", flat=True))
         | set(NSOLinkRetirement.objects.values_list("netbox_device_id", flat=True))
@@ -829,6 +831,7 @@ def _write_orphan_retirements(devices_by_owner: dict, *, deadline: float) -> int
     )
     written = 0
     held: dict = {}
+    deferred = 0
     for owner in sorted(set(devices_by_owner) - excluded):
         devices = devices_by_owner[owner]
         if len(devices) != 1:
@@ -846,8 +849,11 @@ def _write_orphan_retirements(devices_by_owner: dict, *, deadline: float) -> int
         instance = device["nso_instance"]
         if instance not in caps:
             continue
-        if caps[instance] <= 0 or written >= left:
+        if caps[instance] <= 0:
             held[instance] = held.get(instance, 0) + 1
+            continue
+        if written >= MAX_ORPHAN_WRITES_PER_PASS:
+            deferred += 1
             continue
         if time.monotonic() >= deadline:
             logger.info("Link pass stopped its orphan pass at its deadline")
@@ -871,13 +877,16 @@ def _write_orphan_retirements(devices_by_owner: dict, *, deadline: float) -> int
         caps[instance] -= 1
         written += 1
         logger.warning("Link pass retires orphan adapter device %s of NetBox device %s", device.get("id"), owner)
-    if held:
+    for instance, count in sorted(held.items()):
         logger.warning(
-            "Link pass held back orphan adapter devices %s: at most half of an instance's inventory and %d in "
-            "total are pending retirement",
-            held,
+            "Link pass held back %d orphan adapter devices of NSO instance %r: its pending retirements reached "
+            "half of its inventory or %d",
+            count,
+            instance,
             MAX_PENDING_ORPHAN_RETIREMENTS,
         )
+    if deferred:
+        logger.info("Link pass wrote %d orphan retirements; %d more wait for the next pass", written, deferred)
     return written
 
 

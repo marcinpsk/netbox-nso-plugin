@@ -169,7 +169,7 @@ class TestPairedCutoverLinksUnderTheGate(_CutoverCase):
             self.assert_bound(row)
             self.assertIn(f"Device {row.device_id}: link linked", output)
         self.assertEqual(len(self.adapter.link_requests()), sent + 2)
-        self.assertIn("Every selected adapter link is served", output)
+        self.assertIn("Every owed adapter link is served", output)
         self.assert_paired_gate_holds()
 
     def test_link_with_a_device_serves_only_that_device(self):
@@ -228,8 +228,24 @@ class TestPairedCutoverLinksUnderTheGate(_CutoverCase):
         with self.assertRaisesRegex(CommandError, rf"{device.pk} \(provisioning\)") as raised:
             _gate(link=True, device_id=device.pk)
 
-        self.assertNotIn("Every selected adapter link is served", str(raised.exception))
+        self.assertNotIn("Every owed adapter link is served", str(raised.exception))
         self.assertEqual(len(self.adapter.requests), sent)
+        self.assert_paired_gate_holds()
+
+    def test_a_fleet_run_names_a_provisioning_row_and_links_the_owed_rows(self):
+        """Round 3, finding 1: a provision cannot finish under the gate, so the fleet run reports it and succeeds."""
+        first, second = self.rows
+        device = make_device("cut", 4)
+        with deployment.gate_bypass():
+            # A provision that started before the gate closed.
+            manage(device, instance=first.nso_instance, name="cut-4", onboard_status="provisioning")
+
+        output = _gate(link=True)
+
+        self.assert_bound(first)
+        self.assert_bound(second)
+        self.assertIn(f"Device {device.pk}: waiting for its provision (provisioning)", output)
+        self.assertIn("Every owed adapter link is served", output)
         self.assert_paired_gate_holds()
 
     def test_link_on_a_plain_gate_is_refused(self):
