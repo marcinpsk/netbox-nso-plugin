@@ -23,6 +23,7 @@ from netbox_nso_plugin.models import NSOBGPPeerState, NSODeviceManagement, NSOIn
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
 from ._candidate_render_case import ACCEPTED_AT
+from ._link_case import mark_link_served
 from ._outbox_case import enqueue, entries, make_managed, state_of, without_commit_drain
 from ._ownership_case import acquire_bgp_router, acquire_overlay
 from .mixins import IntentPushDeliveryMixin, IntentPushResetMixin, _CascadeFlushMixin
@@ -61,14 +62,17 @@ class BgpGreenfieldBase(IntentPushDeliveryMixin, TestCase):
 
     def _mgmt(self, device=None, adapter_device_id=99):
         device = device or self.device
-        return NSODeviceManagement.objects.get_or_create(
+        management, created = NSODeviceManagement.objects.get_or_create(
             device=device,
             defaults={
                 "nso_instance": self.inst,
                 "nso_device_name": "bgp-gf-dev",
                 "adapter_device_id": adapter_device_id,
             },
-        )[0]
+        )
+        if created and adapter_device_id is not None:
+            mark_link_served(management, source_epoch=None)
+        return management
 
     def _router(self, device=None, asn=None):
         device = device or self.device
@@ -768,6 +772,7 @@ class TestBgpPeerAddViewPushCarriesAf(_CascadeFlushMixin, IntentPushResetMixin, 
         self.mgmt = NSODeviceManagement.objects.create(
             device=self.device, nso_instance=self.inst, nso_device_name="bgp-gf-dev-txn", adapter_device_id=99
         )
+        mark_link_served(self.mgmt, source_epoch=None)
         self.ip = IPAddress.objects.create(address="10.0.0.2/32")
         self.client.force_login(User.objects.create_user("bgpgftxnadmin", is_superuser=True))
 

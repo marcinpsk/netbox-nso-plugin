@@ -10,6 +10,7 @@ from django.test import TestCase
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
 from ._candidate_render_case import ACCEPTED_AT
+from ._link_case import mark_link_served
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushDeliveryMixin
 
@@ -27,14 +28,17 @@ class _FlexAlgoBase(IntentPushDeliveryMixin, TestCase):
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
         inst, _ = NSOInstance.objects.get_or_create(name="fa-inst", defaults={"adapter_instance_id": "fa-inst"})
-        return NSODeviceManagement.objects.get_or_create(
+        management, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={
                 "nso_instance": inst,
                 "nso_device_name": "nso-fa",
                 "adapter_device_id": adapter_device_id,
             },
-        )[0]
+        )
+        if created and management.adapter_device_id is not None:
+            mark_link_served(management, source_epoch=None)
+        return management
 
     def _isis_instance(self, process_tag="CORE"):
         from netbox_routing.models import ISISInstance

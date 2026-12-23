@@ -17,6 +17,7 @@ from netbox_nso_plugin.ownership_grants import OwnershipGrant
 from netbox_nso_plugin.vault_refs import secret_fingerprint
 
 from ._adapter_http import make_session
+from ._link_case import mark_link_served
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushDeliveryMixin
 
@@ -53,7 +54,7 @@ class _SecretBase(IntentPushDeliveryMixin, TestCase):
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
         inst, _ = NSOInstance.objects.get_or_create(name="vault-inst", defaults={"adapter_instance_id": "vault-inst"})
-        return NSODeviceManagement.objects.get_or_create(
+        mgmt, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={
                 "nso_instance": inst,
@@ -61,7 +62,10 @@ class _SecretBase(IntentPushDeliveryMixin, TestCase):
                 "adapter_device_id": adapter_device_id,
                 "manage_snmp": True,
             },
-        )[0]
+        )
+        if created and adapter_device_id is not None:
+            mark_link_served(mgmt, adapter_device_id=adapter_device_id, source_epoch=None)
+        return mgmt
 
     def _community(self, mgmt, community_hash="oldhash1234567890", **kwargs):
         from netbox_nso_plugin.models import NSOSnmpCommunityState
