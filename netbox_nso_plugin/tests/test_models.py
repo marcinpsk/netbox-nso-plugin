@@ -58,13 +58,15 @@ class TestAdapterClientLink(unittest.TestCase):
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_a_malformed_link_answer_is_refused(self, mock_session_cls, _cfg):
-        from netbox_nso_plugin.adapter_client import AdapterError, link_device
+        from netbox_nso_plugin.adapter_client import AdapterError, link_device, reset_session
 
         for broken in ({**_LINKED, "device_id": None}, {**_LINKED, "created": 1}, {**_LINKED, "control_link_seq": -1}):
             with self.subTest(broken=broken):
+                # The client caches its session: a new one per case, so that each case sends its own answer.
+                reset_session()
                 mock_session_cls.return_value = self._session(200, broken)
                 with self.assertRaises(AdapterError) as refused:
-                    link_device(42, {}, link_seq=1)
+                    link_device(42, {}, link_seq=_LINKED["link_seq"])
                 self.assertEqual(refused.exception.code, "invalid_response")
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
@@ -96,11 +98,17 @@ class TestAdapterClientLink(unittest.TestCase):
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_a_malformed_retirement_answer_is_refused(self, mock_session_cls, _cfg):
-        from netbox_nso_plugin.adapter_client import AdapterError, unlink_device
+        from netbox_nso_plugin.adapter_client import AdapterError, reset_session, unlink_device
 
-        mock_session_cls.return_value = self._session(200, {"outcome": "gone", "device_id": None, "link_seq": 1})
-        with self.assertRaises(AdapterError):
-            unlink_device(42, {}, link_seq=1)
+        for outcome in ("gone", [], {}):
+            with self.subTest(outcome=outcome):
+                reset_session()
+                mock_session_cls.return_value = self._session(
+                    200, {"outcome": outcome, "device_id": None, "link_seq": 1}
+                )
+                with self.assertRaises(AdapterError) as refused:
+                    unlink_device(42, {}, link_seq=1)
+                self.assertEqual(refused.exception.code, "invalid_response")
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")

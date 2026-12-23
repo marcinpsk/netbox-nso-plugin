@@ -1002,8 +1002,10 @@ def unlink_device(netbox_device_id: int, body: dict, *, link_seq: int) -> dict:
         "retirement response",
     )
     device_id = answer.get("device_id")
+    outcome = answer.get("outcome")
     if (
-        answer.get("outcome") not in {"retired", "superseded"}
+        not isinstance(outcome, str)
+        or outcome not in {"retired", "superseded"}
         or not _positive_int(answer.get("link_seq"))
         or answer["link_seq"] != link_seq
         or (device_id is not None and not _positive_int(device_id))

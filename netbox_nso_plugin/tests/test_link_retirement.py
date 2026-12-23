@@ -180,6 +180,29 @@ class TestManagementRetirement(_LinkPassCase):
         self.assertIn("nothing was offboarded", entry.comments)
         self.assertNotIn("None", entry.comments)
 
+    def test_a_non_string_retirement_outcome_is_a_recorded_failure_with_backoff(self):
+        """An outcome that is not a string is an invalid answer: the retirement records it and backs off."""
+        from ._adapter_http import make_response
+
+        answered = {}
+
+        def malformed(netbox_device_id, seq, body):
+            return make_response(200, {"outcome": answered["outcome"], "device_id": None, "link_seq": seq})
+
+        self.adapter._retire = malformed
+        NSODeviceManagement.objects.get(pk=self.row.pk).delete()
+        [retirement] = NSOLinkRetirement.objects.all()
+        for outcome in ([], {"retired": True}):
+            with self.subTest(outcome=outcome):
+                answered["outcome"] = outcome
+                NSOLinkRetirement.objects.filter(pk=retirement.pk).update(retry_at=None, last_error="")
+                run = link_runner.run_retirement(retirement.pk, deadline=deadline())
+                self.assertEqual((run.complete, run.outcome), (False, "failed"))
+                current = NSOLinkRetirement.objects.get(pk=retirement.pk)
+                self.assertEqual((current.claim_token, current.claimed_at), ("", None))
+                self.assertIsNotNone(current.retry_at)
+                self.assertNotEqual(current.last_error, "")
+
 
 class TestOrphanPass(_LinkPassCase):
     """K1 and the mass-offboard valve: an adapter device no row owns is retired within two passes."""
