@@ -57,16 +57,6 @@ MAX_PENDING_ORPHAN_RETIREMENTS = 10
 MAX_ORPHAN_WRITES_PER_PASS = 10
 #: How long an automatic link request waits for the row lock (a page render must not wait longer).
 DIVERGENT_REQUEST_LOCK_TIMEOUT = "2s"
-#: The fields a page shows about a row's link, reloaded after an automatic link request.
-_LINK_DISPLAY_FIELDS = (
-    "onboard_status",
-    "link_requested",
-    "link_served",
-    "link_claim_token",
-    "link_claimed_at",
-    "link_retry_at",
-    "adapter_link_error",
-)
 _ADDRESS_ATTEMPTS = 3
 _NEVER = datetime.datetime.min.replace(tzinfo=datetime.UTC)
 _REFUSAL_REASONS = frozenset({"identity_claimed", "identity_leftover"})
@@ -303,7 +293,7 @@ def request_divergent_link(management) -> bool:
     (newer demand, a claim, a refusal and its backoff) keeps its state. A row lock held longer than
     :data:`DIVERGENT_REQUEST_LOCK_TIMEOUT` raises the lock-wait error, and the caller skips the row;
     inside a system job, the job's own lock bound (``jobs.lock_waits_until``) replaces that limit.
-    Afterwards *management* holds the row's current link fields.
+    Afterwards *management* holds the row as it is now.
     """
     from .models import NSODeviceManagement
 
@@ -326,12 +316,14 @@ def request_divergent_link(management) -> bool:
             .values_list("pk", flat=True)
             .first()
         )
+        if observed is not None:
+            # Under the same limit: a table lock can let the row lock through and still block the UPDATE.
+            NSODeviceManagement.objects.filter(pk=management.pk).update(link_requested=F("link_requested") + 1)
         with connection.cursor() as cursor:
             cursor.execute("SELECT set_config('lock_timeout', %s, true)", [previous])
-        if observed is not None:
-            NSODeviceManagement.objects.filter(pk=management.pk).update(link_requested=F("link_requested") + 1)
     try:
-        management.refresh_from_db(fields=_LINK_DISPLAY_FIELDS)
+        # The whole row: a newer link can also have changed its adapter device.
+        management.refresh_from_db()
     except NSODeviceManagement.DoesNotExist:
         logger.info("Management row %s was deleted during its link check", management.pk)
     return observed is not None

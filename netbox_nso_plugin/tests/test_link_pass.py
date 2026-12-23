@@ -287,6 +287,50 @@ class TestDivergence(_PassCase):
         self.assertLess(time.monotonic() - started, 1.5)
         self.assertTrue(mgmt.link_owed)
 
+    def test_a_render_that_lost_to_a_newer_link_shows_its_new_adapter_device(self):
+        """A newer link that moved the row to another adapter device during the render reaches the page."""
+        from netbox_nso_plugin.views import _serving_adapter_device
+
+        stale = self._served_read()
+        self.adapter.devices.clear()
+        link_runner.request_link(self.row.pk)
+        self.assertEqual(run_link(self.row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        moved = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertNotEqual(moved.adapter_device_id, stale.adapter_device_id)
+
+        self.assertIsNone(_serving_adapter_device(stale, None))
+        self.assertEqual(stale.adapter_device_id, moved.adapter_device_id)
+        self.assertFalse(stale.link_owed)
+
+    def test_a_table_lock_cannot_hold_a_render_at_the_update(self):
+        """A SHARE table lock lets the row lock through and blocks the UPDATE; the request's limit covers both."""
+        from netbox_nso_plugin.views import _serving_adapter_device
+
+        locked, release = threading.Event(), threading.Event()
+
+        def hold():
+            try:
+                with transaction.atomic(), connection.cursor() as cursor:
+                    cursor.execute(f"LOCK TABLE {NSODeviceManagement._meta.db_table} IN SHARE MODE")
+                    locked.set()
+                    release.wait(15)
+            finally:
+                connection.close()
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.addCleanup(holder.join, 20)
+        self.addCleanup(release.set)
+        self.assertTrue(locked.wait(10))
+        mgmt = self._served_read()
+        started = time.monotonic()
+        with connection.cursor() as cursor:
+            cursor.execute("SET lock_timeout = 0")
+        self.addCleanup(lambda: connection.cursor().execute("RESET lock_timeout"))
+        with self.assertLogs("netbox_nso_plugin.jobs", "WARNING"):
+            self.assertIsNone(_serving_adapter_device(mgmt, None))
+        self.assertLess(time.monotonic() - started, 5)
+
     def test_a_render_does_not_wait_for_a_held_row_lock(self):
         """A page render skips its link request while another transaction holds the row."""
         from netbox_nso_plugin.views import _serving_adapter_device
