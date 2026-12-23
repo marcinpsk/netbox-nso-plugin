@@ -1516,9 +1516,13 @@ Contract changes the plugin half builds against:
 
 - Replay and stale requests answer at once, before any claim, and write nothing.
 - `retry` also covers a deadlock, a statement timeout, a device deleted mid-request and the
-  spent request budget. One request takes at most 20 s before its commit, plus up to one
-  3 s claim-release lock wait. The plugin client timeout for link and retirement requests
-  stays above that (the 30 s default fits).
+  spent request budget. One request spends at most 20 s before its commit (from the replay
+  read on). After the budget come the driver's close of a cancelled connection (2 s), the
+  backend cancel call (4 s) and the claim release (6 s), so one request takes at most 32 s
+  plus one commit (adapter `docs/api-contract.md`, Duration). The plugin client timeout for
+  link and retirement requests is 40 s.
+- A claim attempt is never cancelled: it can outlive a request that answered `retry`, so a
+  quick retry can see `device_busy` for a short time.
 - `control_link_seq` also moves on create, adopt and rekey.
 - Every intent PUT sends `X-Link-Control-Seq`; a missing header is 422.
 
