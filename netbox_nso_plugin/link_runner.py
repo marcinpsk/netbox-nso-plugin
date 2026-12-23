@@ -1011,7 +1011,7 @@ def drain_link_requests(snapshot: tuple, *, deadline: float, rotation: dict) -> 
         return time.monotonic() < deadline
 
     if devices_by_owner is not None and in_time():
-        result.requested = _request_divergent(rows, devices_by_owner, deadline=deadline)
+        result.requested = _request_divergent(rows, devices_by_owner, deadline=deadline, rotation=rotation)
         if in_time():
             with skipped_on_lock_timeout("Link pass skipped its orphan pass"):
                 result.orphaned = _write_orphan_retirements(devices_by_owner, deadline=deadline)
@@ -1023,11 +1023,13 @@ def drain_link_requests(snapshot: tuple, *, deadline: float, rotation: dict) -> 
     return result
 
 
-def _request_divergent(rows, devices_by_owner: dict, *, deadline: float) -> int:
+def _request_divergent(rows, devices_by_owner: dict, *, deadline: float, rotation: dict) -> int:
     """Request a link for each served row whose adapter device diverged.
 
     *rows* were read before the inventory, so a link served after the inventory read keeps its newer
-    request number, and the conditional request leaves that row alone.
+    request number, and the conditional request leaves that row alone. A row whose lock wait timed
+    out moves behind the others in the next pass (``rotation["divergence_skipped"]``), so locked rows
+    cannot hold the rest of the scan on every pass.
     """
     from .jobs import skipped_on_lock_timeout
 
@@ -1037,14 +1039,23 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float) -> int:
         for row in rows
         if not row.onboard_status and not row.link_claim_token and row.link_served == row.link_requested
     ]
-    for row in sorted(served, key=lambda row: row.pk):
+    skipped = {
+        int(pk): datetime.datetime.fromisoformat(at) for pk, at in rotation.get("divergence_skipped", {}).items()
+    }
+    for row in sorted(served, key=lambda row: (skipped.get(row.pk, _NEVER), row.pk)):
         if current_adapter_device(row, devices_by_owner) is not None:
             continue
         if time.monotonic() >= deadline:
             logger.info("Link pass stopped its divergence check at its deadline")
             break
+        finished = False
         with skipped_on_lock_timeout(f"Link pass skipped management row {row.pk}"):
             requested += int(request_divergent_link(row, deadline=deadline))
+            finished = True
+        if not finished:
+            skipped[row.pk] = datetime.datetime.now(datetime.UTC)
+    current = {row.pk for row in served}
+    rotation["divergence_skipped"] = {str(pk): at.isoformat() for pk, at in skipped.items() if pk in current}
     return requested
 
 

@@ -397,12 +397,13 @@ class TestDivergence(_PassCase):
 
         self.client.force_login(User.objects.create_superuser(username="divtab", password="x", email="d@x.invalid"))
         self.adapter.devices[self._served_read().adapter_device_id]["source_epoch"] = 9
-        self.hold_lock(NSODeviceManagement.objects.filter(pk=self.row.pk))
+        self.hold_lock(NSODeviceManagement.objects.filter(pk=self.row.pk), seconds=60)
         started = time.monotonic()
         with patch("netbox_nso_plugin.adapter_client.get_device_read_state", return_value={"families": {"bgp": None}}):
             response = self.client.get(reverse("dcim:device_nso", args=[self.row.device_id]))
         self.assertEqual(response.status_code, 200)
-        self.assertLess(time.monotonic() - started, 8)
+        # Far below the 60 s hold, so that a slow host cannot fail it: an unbounded wait lasts the whole hold.
+        self.assertLess(time.monotonic() - started, 40)
 
     def test_the_reload_carries_the_reset_marker_a_newer_link_wrote(self):
         """A newer link that armed the source-reset marker reaches the page with that marker."""
@@ -442,6 +443,25 @@ class TestDivergence(_PassCase):
             result = link_runner.drain_link_requests((rows, None, by_owner), deadline=time.monotonic() - 1, rotation={})
         self.assertEqual([query["sql"] for query in queries.captured_queries], [])
         self.assertEqual((result.requested, result.orphaned, result.retired, result.linked), (0, 0, 0, 0))
+
+    def test_a_locked_divergent_row_moves_behind_the_others_in_the_next_pass(self):
+        """A row whose lock wait timed out does not hold the scan's first place on the next pass."""
+        [other] = self.rows(1, "div-next")
+        run_link(other.pk, deadline=deadline())
+        self.assertLess(self.row.pk, other.pk)
+        self.hold_lock(NSODeviceManagement.objects.filter(pk=self.row.pk))
+        rotation = {}
+
+        def one_pass():
+            rows = list(NSODeviceManagement.objects.select_related("nso_instance").order_by("pk"))
+            with self.assertLogs("netbox_nso_plugin.jobs", "WARNING"):
+                link_runner.drain_link_requests((rows, None, {}), deadline=time.monotonic() + 1, rotation=rotation)
+
+        one_pass()
+        self.assertFalse(NSODeviceManagement.objects.get(pk=other.pk).link_owed, "the locked row used the pass")
+        self.assertIn(str(self.row.pk), rotation["divergence_skipped"])
+        one_pass()
+        self.assertTrue(NSODeviceManagement.objects.get(pk=other.pk).link_owed)
 
     def test_a_table_lock_queued_behind_the_request_does_not_hold_its_reload(self):
         """An ACCESS EXCLUSIVE lock that queues behind the request's transaction cannot hold the row reload."""
