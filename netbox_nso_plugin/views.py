@@ -218,8 +218,8 @@ class NSOObjectJournalView(AuthorizedGenericView, ObjectJournalView):
 def _serving_adapter_device(mgmt, adapter_device):
     """Return *adapter_device* when it serves the row's link (a page render).
 
-    Otherwise request a link for a served row, so that the page shows the pending link, and
-    return None.
+    Otherwise request a link for a served row, reload the row so that the page shows the
+    pending link, and return None.
     """
     from . import link_runner
     from .jobs import skipped_on_lock_timeout
@@ -229,27 +229,12 @@ def _serving_adapter_device(mgmt, adapter_device):
     if current is None and not (mgmt.link_owed or mgmt.onboard_status or mgmt.link_claim_token):
         with skipped_on_lock_timeout(f"NSO tab skipped the link request of management row {mgmt.pk}"):
             link_runner.request_divergent_link(mgmt)
+        try:
+            # The whole row for the page: markers and identity that a concurrent read or link wrote.
+            mgmt.refresh_from_db()
+        except NSODeviceManagement.DoesNotExist:
+            logger.info("NSO tab: management row %s was deleted during the render", mgmt.pk)
     return current
-
-
-def _adapter_error_context(mgmt, exc):
-    """Return the tab's adapter error and code. A 404 requests a link for the row.
-
-    When that request finds that a newer link recorded another adapter device, the 404 named the
-    old device, and the tab shows no error.
-    """
-    from . import link_runner
-
-    if exc.code == "not_found":
-        fetched = mgmt.adapter_device_id
-        _serving_adapter_device(mgmt, None)
-        # A fresh read: the request reloads nothing when the row already owed its link.
-        current = NSODeviceManagement.objects.filter(pk=mgmt.pk).values_list("adapter_device_id", flat=True).first()
-        if current != fetched:
-            if current is not None:
-                mgmt.refresh_from_db(fields=link_runner.LINK_RELOAD_FIELDS)
-            return None, None
-    return public_error_message(exc), exc.code
 
 
 @register_model_view(Device, name="nso", path="nso")
@@ -321,8 +306,11 @@ class DeviceNSOTabView(AuthorizedGenericView, generic.ObjectView):
                 # Surface adapter↔NetBox split-brain (orphaned intent) — only renders if any.
                 intent_drift = compute_intent_drift(device, mgmt)
             except AdapterError as exc:
+                adapter_error = public_error_message(exc)
+                adapter_error_code = exc.code
                 logger.debug("Adapter unavailable for device %s: %s", device.pk, exc)
-                adapter_error, adapter_error_code = _adapter_error_context(mgmt, exc)
+                if exc.code == "not_found":
+                    _serving_adapter_device(mgmt, None)
 
             # Capability transparency (I2): the device_capability matrix's unsupported/skipped
             # rows for this device's (ned, sw) — recorded reactively when a prior apply's intent

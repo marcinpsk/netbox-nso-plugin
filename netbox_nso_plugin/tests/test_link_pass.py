@@ -411,6 +411,27 @@ class TestDivergence(_PassCase):
         self.assertTrue(link_runner.request_divergent_link(stale))
         self.assertEqual(stale.reset_pending_source_epoch, 7)
 
+    def test_the_tab_reload_carries_a_store_reset_marker_written_during_the_render(self):
+        """A read that armed the incarnation reset marker during the render reaches the page."""
+        from netbox_nso_plugin.views import _serving_adapter_device
+
+        stale = self._served_read()
+        born = datetime.datetime(2026, 12, 1, tzinfo=datetime.UTC)
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(reset_pending_born=born)
+        self.assertIsNone(_serving_adapter_device(stale, None))
+        self.assertEqual(stale.reset_pending_born, born)
+
+    def test_a_source_epoch_a_read_adopted_after_the_scan_read_is_not_requested(self):
+        """A read moved the served row's source epoch without new demand; the scan's older read requests nothing."""
+        rows = [self._served_read()]
+        [device] = self.adapter.owned(self.row.device_id)
+        device["source_epoch"] = 2
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(adapter_source_epoch=2)
+        by_owner = link_runner.index_by_owner(self.adapter.inventory())
+        result = link_runner.drain_link_requests((rows, None, by_owner), deadline=deadline(), rotation={})
+        self.assertEqual(result.requested, 0)
+        self.assertFalse(NSODeviceManagement.objects.get(pk=self.row.pk).link_owed)
+
     def test_a_pass_past_its_deadline_reads_nothing(self):
         """No stage of the pass starts after the deadline, not even its first plain read."""
         from django.test.utils import CaptureQueriesContext

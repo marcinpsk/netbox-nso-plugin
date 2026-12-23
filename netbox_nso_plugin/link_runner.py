@@ -329,6 +329,9 @@ def request_divergent_link(management) -> bool:
                 link_claim_token="",
                 link_requested=management.link_requested,
                 link_served=F("link_requested"),
+                # The binding the caller compared: a read can move the epoch without new demand.
+                adapter_device_id=management.adapter_device_id,
+                adapter_source_epoch=management.adapter_source_epoch,
             )
             .order_by()
             .values_list("pk", flat=True)
