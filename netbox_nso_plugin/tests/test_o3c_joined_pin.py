@@ -124,7 +124,8 @@ class _AdapterWireSession(LoopbackOnlySession):
         }
         with self.lock:
             self.records.append(record)
-        if self.refuse is not None and self.refuse(record):
+        refuse = type(self).refuse  # read through the class: a function stored there must not bind to self
+        if refuse is not None and refuse(record):
             raise requests.exceptions.ConnectionError("the joined test dropped this request before the adapter")
         response = super().send(request, **kwargs)
         record["status"] = response.status_code
@@ -1531,6 +1532,17 @@ class TestO3CJoinedPinUvVersion(SimpleTestCase):
         assert re.fullmatch(r"\d+\.\d+\.\d+", version), f"setup-uv must pin an exact uv version, got {version!r}"
         # uv rejects --system-certs before 0.11.0.
         assert tuple(int(part) for part in version.split(".")) >= (0, 11, 0)
+
+
+class TestAdapterWireSessionRefusal(SimpleTestCase):
+    def test_a_refused_request_fails_as_a_dropped_connection(self):
+        port = _free_loopback_port()
+        _AdapterWireSession.reset(port)
+        self.addCleanup(_AdapterWireSession.reset, None)
+        _AdapterWireSession.refuse = lambda record: urlparse(record["url"]).path.endswith("/vlan-intent")
+        prepared = requests.Request("PUT", f"http://127.0.0.1:{port}/api/v1/devices/1/vlan-intent", json={}).prepare()
+        with self.assertRaisesRegex(requests.exceptions.ConnectionError, "dropped this request"):
+            _AdapterWireSession().send(prepared)
 
 
 class TestAdapterPins(SimpleTestCase):

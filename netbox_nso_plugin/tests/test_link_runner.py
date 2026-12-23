@@ -302,7 +302,8 @@ class TestRecord(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
         answer = {
             "device_id": 77,
             "source_epoch": 1,
-            "link_seq": 1,
+            # The claim takes the next sequence value; the answer names the one after it.
+            "link_seq": link_runner.issued_link_seq() + 2,
             "control_link_seq": 3,
             "created": True,
             "rebound": False,
@@ -311,6 +312,7 @@ class TestRecord(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
         }
         self.adapter.refuse_next.append((200, answer))
         run = run_link(self.row.pk, deadline=deadline())
+        self.assertNotEqual(int(self.adapter.link_requests()[-1]["headers"]["X-Link-Seq"]), answer["link_seq"])
         self.assertNotEqual(run.result, LinkResult.LINKED)
         row = _reload(self.row)
         self.assertTrue(row.link_owed)
