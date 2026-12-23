@@ -259,6 +259,34 @@ class TestDivergence(_PassCase):
         self.assertTrue(mgmt.link_owed)
         self.assertTrue(NSODeviceManagement.objects.get(pk=self.row.pk).link_owed)
 
+    def test_a_render_does_not_wait_for_a_lock_on_the_netbox_device(self):
+        """The request locks only the management row, not the NetBox device row it orders or joins by."""
+        from dcim.models import Device
+
+        from netbox_nso_plugin.views import _serving_adapter_device
+
+        locked, release = threading.Event(), threading.Event()
+
+        def hold():
+            try:
+                with transaction.atomic():
+                    Device.objects.select_for_update().get(pk=self.row.device_id)
+                    locked.set()
+                    release.wait(15)
+            finally:
+                connection.close()
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.addCleanup(holder.join, 20)
+        self.addCleanup(release.set)
+        self.assertTrue(locked.wait(10))
+        mgmt = self._served_read()
+        started = time.monotonic()
+        self.assertIsNone(_serving_adapter_device(mgmt, None))
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertTrue(mgmt.link_owed)
+
     def test_a_render_does_not_wait_for_a_held_row_lock(self):
         """A page render skips its link request while another transaction holds the row."""
         from netbox_nso_plugin.views import _serving_adapter_device

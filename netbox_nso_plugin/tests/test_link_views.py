@@ -437,6 +437,27 @@ class TestLinkDisplay(_ViewCase):
         self.assertContains(response, "Adapter link pending")
         self.assertTrue(NSODeviceManagement.objects.get(pk=self.row.pk).link_owed)
 
+    def test_a_row_deleted_during_the_adapter_read_still_renders_the_tab(self):
+        """A management row deleted while the tab reads a diverged adapter device does not fail the page."""
+        from netbox_nso_plugin import adapter_client
+
+        row = self.serve()
+        self.adapter.devices[row.adapter_device_id]["source_epoch"] = 2
+        real_get_device = adapter_client.get_device
+
+        def deleted_meanwhile(device_id):
+            NSODeviceManagement.objects.filter(pk=self.row.pk).delete()
+            return real_get_device(device_id)
+
+        with (
+            patch("netbox_nso_plugin.adapter_client.get_device", side_effect=deleted_meanwhile),
+            patch("netbox_nso_plugin.adapter_client.get_device_read_state", return_value={"families": {}}),
+        ):
+            response = self.tab()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(NSODeviceManagement.objects.filter(pk=self.row.pk).exists())
+
     def test_the_tab_does_not_mirror_an_unowned_same_name_device(self):
         """F16: an adapter device with the row's id and NSO name but no NetBox owner does not serve the row."""
         adapter_device_id = self.adapter.add_device(

@@ -301,7 +301,8 @@ def request_divergent_link(management) -> bool:
 
     The automatic request of a page render or the periodic pass. A row that changed after that read
     (newer demand, a claim, a refusal and its backoff) keeps its state. A row lock held longer than
-    :data:`DIVERGENT_REQUEST_LOCK_TIMEOUT` raises the lock-wait error, and the caller skips the row.
+    :data:`DIVERGENT_REQUEST_LOCK_TIMEOUT` raises the lock-wait error, and the caller skips the row;
+    inside a system job, the job's own lock bound (``jobs.lock_waits_until``) replaces that limit.
     Afterwards *management* holds the row's current link fields.
     """
     from .models import NSODeviceManagement
@@ -312,7 +313,8 @@ def request_divergent_link(management) -> bool:
             previous = cursor.fetchone()[0]
             cursor.execute("SELECT set_config('lock_timeout', %s, true)", [DIVERGENT_REQUEST_LOCK_TIMEOUT])
         observed = (
-            NSODeviceManagement.objects.select_for_update()
+            # of=self and no default ordering: ordering by the device FK would join and lock dcim_device.
+            NSODeviceManagement.objects.select_for_update(of=("self",))
             .filter(
                 pk=management.pk,
                 onboard_status="",
@@ -320,6 +322,7 @@ def request_divergent_link(management) -> bool:
                 link_requested=management.link_requested,
                 link_served=F("link_requested"),
             )
+            .order_by()
             .values_list("pk", flat=True)
             .first()
         )
