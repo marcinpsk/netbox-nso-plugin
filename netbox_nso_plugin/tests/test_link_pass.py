@@ -381,6 +381,29 @@ class TestDivergence(_PassCase):
         self.assertLess(time.monotonic() - started, 8)
         self.assertEqual(result.requested, 0)
 
+    def test_the_divergence_lock_wait_ends_at_the_pass_deadline(self):
+        """The 2 s request limit never carries a lock wait past the pass deadline."""
+        rows = [self._served_read()]
+        self.hold_lock(NSODeviceManagement.objects.filter(pk=self.row.pk))
+        started = time.monotonic()
+        with self.assertLogs("netbox_nso_plugin.jobs", "WARNING"):
+            link_runner.drain_link_requests((rows, None, {}), deadline=time.monotonic() + 0.5, rotation={})
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_the_tab_does_not_wait_for_a_held_row_lock_in_its_read_state_observation(self):
+        """A full tab GET of a diverged row skips both the link request and the observation of a locked row."""
+        from django.urls import reverse
+        from users.models import User
+
+        self.client.force_login(User.objects.create_superuser(username="divtab", password="x", email="d@x.invalid"))
+        self.adapter.devices[self._served_read().adapter_device_id]["source_epoch"] = 9
+        self.hold_lock(NSODeviceManagement.objects.filter(pk=self.row.pk))
+        started = time.monotonic()
+        with patch("netbox_nso_plugin.adapter_client.get_device_read_state", return_value={"families": {"bgp": None}}):
+            response = self.client.get(reverse("dcim:device_nso", args=[self.row.device_id]))
+        self.assertEqual(response.status_code, 200)
+        self.assertLess(time.monotonic() - started, 8)
+
     def test_a_table_lock_queued_behind_the_request_does_not_hold_its_reload(self):
         """An ACCESS EXCLUSIVE lock that queues behind the request's transaction cannot hold the row reload."""
         queued = threading.Event()

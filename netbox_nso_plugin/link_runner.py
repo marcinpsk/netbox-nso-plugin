@@ -1033,7 +1033,7 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float) -> int:
         # The job's lock bound would replace the request's own limit: a locked row must not use up the pass.
         with (
             skipped_on_lock_timeout(f"Link pass skipped management row {row.pk}"),
-            lock_waits_until(time.monotonic() + DIVERGENT_REQUEST_LOCK_SECONDS),
+            lock_waits_until(min(deadline, time.monotonic() + DIVERGENT_REQUEST_LOCK_SECONDS)),
         ):
             requested += int(request_divergent_link(row))
     return requested

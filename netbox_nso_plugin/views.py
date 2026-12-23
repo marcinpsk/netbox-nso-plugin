@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from types import MappingProxyType
 from uuid import uuid4
@@ -164,6 +165,8 @@ def _observe_live_read_state(device, mgmt):
     from . import adapter_client as client
     from .adapter_client import AdapterError
     from .families import ALL_FAMILY_KEYS, FAMILIES_VERSION
+    from .jobs import lock_waits_until, skipped_on_lock_timeout
+    from .link_runner import DIVERGENT_REQUEST_LOCK_SECONDS
     from .read_gate import observe_aggregate
 
     try:
@@ -173,7 +176,12 @@ def _observe_live_read_state(device, mgmt):
         return [], None
     families = rs_doc.get("families") or {}
     try:
-        observe_aggregate(mgmt, families, epoch=mgmt.adapter_device_id)
+        # A page render waits for the row lock no longer than its link request does.
+        with (
+            skipped_on_lock_timeout(f"NSO tab skipped the read-state observation of management row {mgmt.pk}"),
+            lock_waits_until(time.monotonic() + DIVERGENT_REQUEST_LOCK_SECONDS),
+        ):
+            observe_aggregate(mgmt, families, epoch=mgmt.adapter_device_id)
     except Exception:  # noqa: BLE001 — the tab must never 500 on read-state bookkeeping
         logger.exception("read-state observation failed for device %s", device.pk)
     try:
@@ -222,6 +230,20 @@ def _serving_adapter_device(mgmt, adapter_device):
         with skipped_on_lock_timeout(f"NSO tab skipped the link request of management row {mgmt.pk}"):
             link_runner.request_divergent_link(mgmt)
     return current
+
+
+def _adapter_error_context(mgmt, exc):
+    """Return the tab's adapter error and code. A 404 requests a link for the row.
+
+    When that request finds that a newer link recorded another adapter device, the 404 named the
+    old device, and the tab shows no error.
+    """
+    if exc.code == "not_found":
+        fetched = mgmt.adapter_device_id
+        _serving_adapter_device(mgmt, None)
+        if mgmt.adapter_device_id != fetched:
+            return None, None
+    return public_error_message(exc), exc.code
 
 
 @register_model_view(Device, name="nso", path="nso")
@@ -293,11 +315,8 @@ class DeviceNSOTabView(AuthorizedGenericView, generic.ObjectView):
                 # Surface adapter↔NetBox split-brain (orphaned intent) — only renders if any.
                 intent_drift = compute_intent_drift(device, mgmt)
             except AdapterError as exc:
-                adapter_error = public_error_message(exc)
-                adapter_error_code = exc.code
                 logger.debug("Adapter unavailable for device %s: %s", device.pk, exc)
-                if exc.code == "not_found":
-                    _serving_adapter_device(mgmt, None)
+                adapter_error, adapter_error_code = _adapter_error_context(mgmt, exc)
 
             # Capability transparency (I2): the device_capability matrix's unsupported/skipped
             # rows for this device's (ned, sw) — recorded reactively when a prior apply's intent

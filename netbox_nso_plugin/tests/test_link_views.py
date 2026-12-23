@@ -458,6 +458,27 @@ class TestLinkDisplay(_ViewCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(NSODeviceManagement.objects.filter(pk=self.row.pk).exists())
 
+    def test_a_stale_not_found_does_not_ask_for_re_onboarding_after_a_newer_link(self):
+        """A 404 for the old adapter id, answered after a newer link recorded another device, shows no warning."""
+        from netbox_nso_plugin import adapter_client
+
+        row = self.serve()
+        real_get_device = adapter_client.get_device
+
+        def relinked_meanwhile(device_id):
+            self.adapter.devices.pop(row.adapter_device_id)
+            moved = self.adapter.add_device(
+                netbox_device_id=row.device_id, nso_instance="inst", nso_device_name="views-node"
+            )
+            NSODeviceManagement.objects.filter(pk=row.pk).update(adapter_device_id=moved)
+            return real_get_device(device_id)
+
+        with patch("netbox_nso_plugin.adapter_client.get_device", side_effect=relinked_meanwhile):
+            response = self.tab()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "no longer in the adapter")
+
     def test_the_tab_does_not_mirror_an_unowned_same_name_device(self):
         """F16: an adapter device with the row's id and NSO name but no NetBox owner does not serve the row."""
         adapter_device_id = self.adapter.add_device(
