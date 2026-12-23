@@ -14,6 +14,7 @@ only writer of the link outcome fields, apart from the restore command.
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import datetime
 import enum
@@ -50,8 +51,8 @@ LINK_REFUSAL_RETRY = datetime.timedelta(minutes=30)
 LINK_TRANSIENT_RETRY = datetime.timedelta(minutes=1)
 MAX_LINK_RUNS_PER_RUN = 10
 MAX_RETIREMENTS_PER_RUN = 10
-#: The mass-offboard valve: at most this many orphan retirements are written per pass.
-MAX_ORPHAN_RETIREMENTS_PER_RUN = 10
+#: The mass-offboard valve: at most this many orphan retirements are pending at one time.
+MAX_PENDING_ORPHAN_RETIREMENTS = 10
 _ADDRESS_ATTEMPTS = 3
 _NEVER = datetime.datetime.min.replace(tzinfo=datetime.UTC)
 _REFUSAL_REASONS = frozenset({"identity_claimed", "identity_leftover"})
@@ -539,13 +540,15 @@ def _record(claimed: ClaimedLink, answer: _Answer) -> tuple[LinkRun, tuple | Non
             "adapter_device_id": response["device_id"],
             "adapter_source_epoch": response["source_epoch"],
             "source_epoch_aware": True,
-            "source_rekey_pending": False,
             "link_control_seq": response["control_link_seq"],
             "link_served": max(row.link_served, target["request"]),
             "link_retry_at": None,
             "adapter_link_error": "",
             "link_bound": {"nso_instance": target["nso_instance"], "nso_device_name": target["nso_device_name"]},
         }
+        if row.link_requested == target["request"]:
+            # A fence armed during the request (a rebuilt store) waits for a link that covers its demand.
+            values["source_rekey_pending"] = False
         if (row.adapter_device_id, row.adapter_source_epoch) != (response["device_id"], response["source_epoch"]):
             invalidate_delivery_baselines(row.device_id)
             blanked = invalidate_source_admissions(row)
@@ -786,7 +789,7 @@ def inventory_entry_problem(device: dict) -> str | None:
 
 
 def _orphan_caps(devices_by_owner: dict, managed_instances: set) -> dict:
-    """Return the orphan retirements each NSO instance may take in one pass: half its inventory at most."""
+    """Return the orphan retirements each NSO instance may have pending: half its inventory at most."""
     inventory: dict = {}
     for devices in devices_by_owner.values():
         for device in devices:
@@ -811,7 +814,14 @@ def _write_orphan_retirements(devices_by_owner: dict, *, deadline: float) -> int
     managed_instances = set(
         NSOInstance.objects.filter(managed_devices__isnull=False).values_list("adapter_instance_id", flat=True)
     )
-    caps = _orphan_caps(devices_by_owner, managed_instances)
+    # The valve bounds the pending retirements, so sends that lag behind cannot let later passes add more.
+    pending = collections.Counter(
+        NSOLinkRetirement.objects.filter(management_key__isnull=True).values_list("nso_instance", flat=True)
+    )
+    caps = {
+        instance: cap - pending[instance] for instance, cap in _orphan_caps(devices_by_owner, managed_instances).items()
+    }
+    left = MAX_PENDING_ORPHAN_RETIREMENTS - sum(pending.values())
     excluded = (
         set(NSODeviceManagement.objects.values_list("device_id", flat=True))
         | set(NSOLinkRetirement.objects.values_list("netbox_device_id", flat=True))
@@ -836,7 +846,7 @@ def _write_orphan_retirements(devices_by_owner: dict, *, deadline: float) -> int
         instance = device["nso_instance"]
         if instance not in caps:
             continue
-        if caps[instance] <= 0 or written >= MAX_ORPHAN_RETIREMENTS_PER_RUN:
+        if caps[instance] <= 0 or written >= left:
             held[instance] = held.get(instance, 0) + 1
             continue
         if time.monotonic() >= deadline:
@@ -864,9 +874,9 @@ def _write_orphan_retirements(devices_by_owner: dict, *, deadline: float) -> int
     if held:
         logger.warning(
             "Link pass held back orphan adapter devices %s: at most half of an instance's inventory and %d in "
-            "total retire per pass",
+            "total are pending retirement",
             held,
-            MAX_ORPHAN_RETIREMENTS_PER_RUN,
+            MAX_PENDING_ORPHAN_RETIREMENTS,
         )
     return written
 

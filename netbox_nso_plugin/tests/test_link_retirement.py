@@ -269,15 +269,33 @@ class TestOrphanPass(_LinkPassCase):
     def test_the_valve_caps_orphan_retirements_per_pass(self):
         """F9: a large instance still retires at most the absolute cap per pass."""
         self.served_rows(9, "cap")
-        owners = [779000 + index for index in range(link_runner.MAX_ORPHAN_RETIREMENTS_PER_RUN + 10)]
+        owners = [779000 + index for index in range(link_runner.MAX_PENDING_ORPHAN_RETIREMENTS + 10)]
         for owner in owners:
             self.adapter.add_device(netbox_device_id=owner, nso_instance="inst", nso_device_name=f"c{owner}")
         tick()
         self.assertEqual(
             len([owner for owner in owners if not self.adapter.owned(owner)]),
-            link_runner.MAX_ORPHAN_RETIREMENTS_PER_RUN,
+            link_runner.MAX_PENDING_ORPHAN_RETIREMENTS,
         )
         self.assertFalse(NSOLinkRetirement.objects.exists(), "the pass decided more than it retired")
+
+    def lagging_orphans(self, count):
+        owners = [882000 + index for index in range(count)]
+        for owner in owners:
+            self.adapter.add_device(netbox_device_id=owner, nso_instance="inst", nso_device_name=f"lag{owner}")
+        # The orphan sends lag: every retirement of these devices answers device_busy.
+        self.adapter.busy_retirements = set(owners)
+        tick()
+        tick()
+        return NSOLinkRetirement.objects.filter(management_key__isnull=True).count()
+
+    def test_pending_orphan_retirements_count_against_the_absolute_cap(self):
+        """Round 2, finding 1: orphans whose sends lag never pass the absolute cap over two passes."""
+        self.assertEqual(self.lagging_orphans(20), link_runner.MAX_PENDING_ORPHAN_RETIREMENTS)
+
+    def test_pending_orphan_retirements_count_against_half_the_instance(self):
+        """Round 2, finding 1: orphans whose sends lag never pass half of the instance over two passes."""
+        self.assertEqual(self.lagging_orphans(6), 3)
 
     def test_a_malformed_inventory_entry_proves_no_orphan(self):
         """F9: an entry without an NSO instance or a link key fails closed at the boundary."""

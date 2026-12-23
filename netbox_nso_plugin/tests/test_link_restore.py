@@ -201,6 +201,37 @@ class TestPairedCutoverLinksUnderTheGate(_CutoverCase):
         self.assert_bound(second)
         self.assert_paired_gate_holds()
 
+    def test_a_rerun_after_a_refusal_runs_the_link_again(self):
+        """Round 2, finding 3: --link is an operator retry; the refusal backoff does not block the rerun."""
+        first, _second = self.rows
+        self.adapter.refuse_next.append(
+            (409, {"error": {"code": "conflict", "message": "x", "detail": {"reason": "identity_claimed"}}})
+        )
+        with self.assertRaises(CommandError):
+            _gate(link=True, device_id=first.device_id)
+        self.assertIsNotNone(self.reload(first).link_retry_at)
+
+        output = _gate(link=True, device_id=first.device_id)
+
+        self.assert_bound(first)
+        self.assertIn(f"Device {first.device_id}: link linked", output)
+        self.assert_paired_gate_holds()
+
+    def test_link_names_a_device_that_waits_for_its_provision(self):
+        """Round 2, finding 3: a provisioning row is not linked; --link says why and fails."""
+        device = make_device("cut", 3)
+        with deployment.gate_bypass():
+            # A provision that started before the gate closed.
+            manage(device, instance=self.rows[0].nso_instance, name="cut-3", onboard_status="provisioning")
+        sent = len(self.adapter.requests)
+
+        with self.assertRaisesRegex(CommandError, rf"{device.pk} \(provisioning\)") as raised:
+            _gate(link=True, device_id=device.pk)
+
+        self.assertNotIn("Every selected adapter link is served", str(raised.exception))
+        self.assertEqual(len(self.adapter.requests), sent)
+        self.assert_paired_gate_holds()
+
     def test_link_on_a_plain_gate_is_refused(self):
         """F1: --link is a paired-activation maintenance action; a plain gate refuses it and sends nothing."""
         NSOIntentDeploymentControl.objects.filter(pk=1).update(paired_activation=False)

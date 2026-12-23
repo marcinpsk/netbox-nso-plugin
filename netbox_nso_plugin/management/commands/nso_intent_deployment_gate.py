@@ -281,20 +281,22 @@ class Command(BaseCommand):
         from netbox_nso_plugin.deployment_probe import maintenance_gate
         from netbox_nso_plugin.models import LINK_OWED, NSODeviceManagement
 
-        rows = NSODeviceManagement.objects.filter(LINK_OWED).order_by("pk")
+        rows = NSODeviceManagement.objects.order_by("pk")
         if device_id is not None:
-            if not NSODeviceManagement.objects.filter(device_id=device_id).exists():
-                raise CommandError(f"No NSO-managed device exists for id {device_id}")
             rows = rows.filter(device_id=device_id)
-        failed = []
+            if not rows.exists():
+                raise CommandError(f"No NSO-managed device exists for id {device_id}")
         with maintenance_gate(), gate_bypass():
-            for pk, owner in list(rows.values_list("pk", "device_id")):
+            for pk, owner in list(rows.filter(LINK_OWED).values_list("pk", "device_id")):
                 run = _run_owed_link(pk)
                 self.stdout.write(f"Device {owner}: link {run.result}" + (f" ({run.message})" if run.message else ""))
-                if NSODeviceManagement.objects.filter(LINK_OWED, pk=pk).exists():
-                    failed.append(owner)
-        if failed:
-            raise CommandError(f"Devices {failed} still owe their adapter link; fix the cause and run --link again")
+        unready = [row for row in rows if not row.link_ready]
+        if unready:
+            details = "; ".join(f"{row.device_id} ({_unready_reason(row)})" for row in unready)
+            raise CommandError(
+                f"Devices {[row.device_id for row in unready]} still owe or wait for their adapter link: {details}. "
+                "Fix the cause and run --link again"
+            )
         self.stdout.write("Every selected adapter link is served; normal work stays quiesced")
 
     def _maintenance(self, options):
@@ -553,10 +555,23 @@ class Command(BaseCommand):
 
 
 def _run_owed_link(management_pk):
-    """Run one link attempt for a row in a maintenance window."""
+    """Run one link attempt for a row in a maintenance window, as an explicit operator retry."""
     from netbox_nso_plugin import link_runner
 
+    # Like Retry: the request also clears a refusal backoff, so a rerun after a fix runs at once.
+    link_runner.request_link(management_pk)
     return link_runner.run_link(management_pk, deadline=time.monotonic() + link_runner.LINK_ATTEMPT_BUDGET_SECONDS)
+
+
+def _unready_reason(row) -> str:
+    """Say why one management row has no served adapter link."""
+    if row.onboard_status:
+        return row.get_onboard_status_display().lower()
+    if row.link_owed:
+        return row.adapter_link_error or "the link is still owed"
+    if row.source_rekey_pending:
+        return "its source fence is armed"
+    return "it has no adapter mapping"
 
 
 def router_inventory(management):

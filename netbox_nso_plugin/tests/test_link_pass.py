@@ -16,7 +16,7 @@ from netbox_nso_plugin.link_runner import LinkResult, run_link
 from netbox_nso_plugin.models import NSODeviceManagement, NSOFamilyReadState
 
 from ._link_adapter import LinkAdapter
-from ._link_case import deadline, expire_backoff, make_device, make_instance, manage, mark_link_served
+from ._link_case import Gate, Worker, deadline, expire_backoff, make_device, make_instance, manage, mark_link_served
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
 
@@ -219,6 +219,31 @@ class TestAdapterRestore(_PassCase):
         self.assertTrue(row.link_ready)
         self.assertEqual(row.adapter_device_id, resurrected)
         self.assertEqual(self.adapter.owned(gone_device.pk), [])
+
+
+class TestFenceDuringTheRequest(_PassCase):
+    def test_a_fence_armed_during_the_request_survives_the_old_answer(self):
+        """Round 2, finding 2: a link claimed before a store rebuild cannot clear the fence the rebuild armed."""
+        from netbox_nso_plugin.read_gate import RAN, SKIPPED_UNAVAILABLE
+
+        [row] = self.rows(1, "fence")
+        run_link(row.pk, deadline=deadline())
+        self.assertEqual(read(row, "store-a"), (RAN, 1))
+        link_runner.request_link(row.pk)
+        gate = Gate()
+        self.adapter.before_apply = gate
+        worker = Worker(lambda: run_link(row.pk, deadline=deadline())).start()
+        assert gate.entered.wait(10), "the link never reached the adapter"
+        self.assertEqual(read(row, "store-b"), (SKIPPED_UNAVAILABLE, 0))
+        gate.release.set()
+        self.assertEqual(worker.wait_result().result, LinkResult.LINKED)
+
+        current = NSODeviceManagement.objects.get(pk=row.pk)
+        self.assertTrue(current.source_rekey_pending, "the old answer cleared the fence of the rebuilt store")
+        self.assertTrue(current.link_owed)
+        self.assertEqual(read(row, "store-b", attempt_id=2), (SKIPPED_UNAVAILABLE, 0))
+        self.assertEqual(run_link(row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        self.assertEqual(read(row, "store-b", attempt_id=3), (RAN, 1))
 
 
 class TestRetirementBudget(_PassCase):
