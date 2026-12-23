@@ -294,7 +294,8 @@ class Command(BaseCommand):
                 self.stdout.write(f"Device {owner}: link {run.result}" + (f" ({run.message})" if run.message else ""))
         unready = [row for row in rows if not row.link_ready]
         # A provision cannot finish under the gate; the fleet run names it and does not fail on it.
-        failed = [row for row in unready if device_id is not None or row.pk in attempted]
+        # A row that became owed during the run (an ungated demand writer) fails it too.
+        failed = [row for row in unready if device_id is not None or row.pk in attempted or row.link_owed]
         for row in unready:
             if row not in failed:
                 state = "waiting for its provision" if row.onboard_status else "not linked"

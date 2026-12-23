@@ -248,6 +248,31 @@ class TestPairedCutoverLinksUnderTheGate(_CutoverCase):
         self.assertIn("Every owed adapter link is served", output)
         self.assert_paired_gate_holds()
 
+    def test_a_row_that_becomes_owed_during_the_run_fails_it(self):
+        """Round 4: a row owed during the fleet run is named and fails the run; a rerun links it."""
+        first, second = self.rows
+        _gate(link=True, device_id=second.device_id)
+        self.assert_bound(second)
+        armed = {"on": True}
+
+        def demand_during_the_first_link(method, path, body):
+            if armed["on"] and path.endswith(f"/netbox-devices/{first.device_id}/link"):
+                armed["on"] = False
+                # An ungated demand writer (a device address save, a read-gate adoption) runs meanwhile.
+                link_runner.request_link(second.pk)
+
+        self.adapter.before_apply = demand_during_the_first_link
+
+        with self.assertRaisesRegex(CommandError, rf"{second.device_id} \(the link is still owed\)") as raised:
+            _gate(link=True)
+
+        self.assertIn("run --link again", str(raised.exception))
+        self.assert_bound(first)
+        self.assertTrue(self.reload(second).link_owed)
+        output = _gate(link=True)
+        self.assert_bound(second)
+        self.assertIn("Every owed adapter link is served", output)
+
     def test_link_on_a_plain_gate_is_refused(self):
         """F1: --link is a paired-activation maintenance action; a plain gate refuses it and sends nothing."""
         NSOIntentDeploymentControl.objects.filter(pk=1).update(paired_activation=False)
