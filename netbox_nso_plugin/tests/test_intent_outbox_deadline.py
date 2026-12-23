@@ -261,6 +261,7 @@ class TestTheSendCarriesItsOwnDeadline(_DripCase):
             thread.join(timeout=8)
 
         assert not thread.is_alive(), "direct delivery outlived its send deadline"
+        assert self.server.streaming.is_set(), "the far side never began the response this pin needs"
         assert len(errors) == 1
         assert isinstance(errors[0], delivery.SendDeadlineExceeded)
         recorded = NSODeviceManagement.objects.get(pk=self.mgmt.pk).intent_push_errors or {}
