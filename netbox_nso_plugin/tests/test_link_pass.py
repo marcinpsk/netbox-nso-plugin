@@ -757,6 +757,36 @@ class TestAddressDemand(_PassCase):
         tick()
         self.assertEqual(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"], "192.0.2.51")
 
+    def test_an_address_deleted_after_the_footprint_read_does_not_stop_the_tick(self):
+        """The claim reads the footprint again when an address it read is deleted before its lock."""
+        from dcim.models import Device
+        from ipam.models import IPAddress
+
+        from netbox_nso_plugin import management_lifecycle
+
+        device = make_device("gone", address="192.0.2.60/32")
+        row = manage(device, instance=self.instance, name="gone-node")
+        real_footprint = management_lifecycle._control_footprint
+        reads = []
+
+        def footprint_then_delete(device_id):
+            footprint = real_footprint(device_id)
+            if not reads:
+                # An operator clears and deletes the primary address after the footprint read.
+                Device.objects.filter(pk=device_id).update(primary_ip4=None)
+                IPAddress.objects.filter(pk=device.primary_ip4_id).delete()
+            reads.append(device_id)
+            return footprint
+
+        with (
+            patch.object(management_lifecycle, "_control_footprint", side_effect=footprint_then_delete),
+            patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)) as sweep,
+        ):
+            tick()
+        sweep.assert_called_once()
+        self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_ready)
+        self.assertIsNone(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"])
+
     def test_the_control_audit_requests_a_link_on_divergence(self):
         """W6: the audit compare requests a link instead of writing control itself."""
         from netbox_nso_plugin.management_lifecycle import reconcile_management_control

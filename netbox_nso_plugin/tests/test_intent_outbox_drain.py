@@ -175,6 +175,57 @@ class TestTheTickDrainsTheTail(_DrainCase):
 
         assert order == ["refresh", "link", "drain", "settle"]
 
+    def test_a_failed_link_pass_still_drains_and_sweeps(self):
+        """Fault injection: the link pass raises, because each real failure it isolates has its own test."""
+        from netbox_nso_plugin import jobs
+
+        order = []
+
+        def record(name, result):
+            def _call(*args, **kwargs):
+                order.append(name)
+                return result
+
+            return _call
+
+        def failing_link(*args, **kwargs):
+            order.append("link")
+            raise RuntimeError("the link pass failed")
+
+        with (
+            patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], {}, {})),
+            patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", side_effect=record("refresh", (0, 0))),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests", side_effect=failing_link),
+            patch("netbox_nso_plugin.drain.drain_intent_outbox", side_effect=record("drain", (0, 0))),
+            patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", side_effect=record("settle", (0, 0))),
+            self.assertLogs("netbox_nso_plugin.jobs", level="ERROR") as logs,
+        ):
+            system_job(jobs.RefreshDeviceSyncCacheJob).run()
+
+        assert order == ["refresh", "link", "drain", "settle"]
+        assert any("link pass failed" in line for line in logs.output), logs.output
+
+    def test_a_pause_or_a_timeout_in_the_link_pass_still_ends_the_tick(self):
+        from netbox_nso_plugin import jobs
+        from netbox_nso_plugin.deployment import DeploymentQuiesced
+
+        for stop in (DeploymentQuiesced("paused"), jobs._RunTimedOut()):
+            later = []
+            with (
+                self.subTest(stop=type(stop).__name__),
+                patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], {}, {})),
+                patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
+                patch("netbox_nso_plugin.link_runner.drain_link_requests", side_effect=stop),
+                patch("netbox_nso_plugin.drain.drain_intent_outbox", side_effect=lambda **_: later.append("drain")),
+                patch(
+                    "netbox_nso_plugin.settlement.sweep_static_route_settlements",
+                    side_effect=lambda **_: later.append("settle"),
+                ),
+                self.assertRaises(type(stop)),
+            ):
+                jobs.RefreshDeviceSyncCacheJob._run(time.monotonic() + 200, {}, {}, {}, {})
+            assert later == [], later
+
     def test_an_adapter_outage_still_runs_database_compaction(self):
         from netbox_nso_plugin import jobs
 

@@ -384,8 +384,13 @@ class RefreshDeviceSyncCacheJob(_PluginSystemJob):
         links = None
         if not outage:
             # The request limit too, so that a link request cannot spend the drain's share.
-            with lock_waits_until(before_drain), requests_until(before_drain):
-                links = drain_link_requests(snapshot, deadline=before_drain, rotation=link_rotation)
+            try:
+                with lock_waits_until(before_drain), requests_until(before_drain):
+                    links = drain_link_requests(snapshot, deadline=before_drain, rotation=link_rotation)
+            except DeploymentQuiesced:
+                raise
+            except Exception:  # noqa: BLE001 (owed links retry next tick; the drain and the sweep must still run)
+                logger.exception("RefreshDeviceSyncCacheJob: link pass failed")
         # LAST, and on its own candidate query: the link pass above wrote the database.
         #
         # The one thing the fresh query must NOT re-litigate is a proven global outage. The

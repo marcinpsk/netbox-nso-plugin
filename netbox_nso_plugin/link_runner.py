@@ -421,6 +421,7 @@ def _stamp_attempt(management_pk: int) -> None:
 
 def _claim(management_pk: int, *, deadline: float) -> ClaimedLink | LinkRun:
     """Claim one owed row under the control footprint (L2, L4, L5, L6). No adapter call."""
+    from .intent_state import RendererTargetsChanged
     from .management_lifecycle import _control_footprint
     from .models import NSODeviceManagement
 
@@ -431,7 +432,11 @@ def _claim(management_pk: int, *, deadline: float) -> ClaimedLink | LinkRun:
         footprint = _control_footprint(device_id)
         if footprint is None:
             return LinkRun(LinkResult.GONE, True)
-        claimed = _claim_locked(management_pk, device_id, footprint, deadline=deadline)
+        try:
+            claimed = _claim_locked(management_pk, device_id, footprint, deadline=deadline)
+        except RendererTargetsChanged:
+            # A footprint row was deleted or moved before the lock: read the footprint again.
+            claimed = _ADDRESSES_MOVED
         if claimed is not _ADDRESSES_MOVED:
             return claimed
     return LinkRun(LinkResult.ADDRESSES_CHANGED, True)
