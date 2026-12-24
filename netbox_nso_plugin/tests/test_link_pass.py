@@ -787,6 +787,43 @@ class TestAddressDemand(_PassCase):
         self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_ready)
         self.assertIsNone(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"])
 
+    def test_a_management_address_that_another_device_peers_with_links(self):
+        """iBGP over loopbacks: another managed device renders this device's primary address as its BGP peer."""
+        from dcim.models import Device
+        from django.contrib.contenttypes.models import ContentType
+        from ipam.models import ASN, RIR
+        from netbox_routing.models import BGPPeer, BGPRouter, BGPScope
+
+        from netbox_nso_plugin.models import NSOBGPPeerState
+
+        from ._ownership_case import acquire_overlay
+
+        device = make_device("ibgp", address="192.0.2.80/32")
+        row = manage(device, instance=self.instance, name="ibgp-node")
+        neighbor = manage(make_device("ibgp", 2), instance=self.instance, name="ibgp-neighbor")
+        rir = RIR.objects.create(name="Link private", slug="link-private")
+        local_as = ASN.objects.create(asn=64540, rir=rir)
+        router = BGPRouter.objects.create(
+            assigned_object_type=ContentType.objects.get_for_model(Device),
+            assigned_object_id=neighbor.device_id,
+            asn=local_as,
+            name="64540",
+        )
+        peer = BGPPeer.objects.create(
+            scope=BGPScope.objects.create(router=router), peer=device.primary_ip4, remote_as=local_as, enabled=True
+        )
+        acquire_overlay(
+            NSOBGPPeerState,
+            management=neighbor,
+            bgp_peer=peer,
+            asn_str="64540",
+            vrf_name="",
+            peer_address_str="192.0.2.80",
+            status="accepted",
+        )
+        self.assertEqual(run_link(row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        self.assertEqual(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"], "192.0.2.80")
+
     def test_the_control_audit_requests_a_link_on_divergence(self):
         """W6: the audit compare requests a link instead of writing control itself."""
         from netbox_nso_plugin.management_lifecycle import reconcile_management_control

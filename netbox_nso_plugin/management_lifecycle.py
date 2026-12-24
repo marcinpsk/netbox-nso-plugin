@@ -97,8 +97,9 @@ def _control_footprint(device_id):
     delivery families are not read here and are never frozen across an adapter round trip.
     """
     from dcim.models import Device
+    from ipam.models import IPAddress
 
-    from .intent_state import MutationFootprint, SourceRow
+    from .intent_state import MutationFootprint, SourceRow, renderer_device_ids
 
     identity = (
         Device.objects.filter(pk=device_id).values_list("pk", "primary_ip4_id", "primary_ip6_id", "oob_ip_id").first()
@@ -106,8 +107,12 @@ def _control_footprint(device_id):
     if identity is None:
         return None
     address_ids = {value for value in identity[1:] if value is not None}
+    # Another device can render an address too, for example as the peer of its BGP session.
+    readers = {
+        reader for address in IPAddress.objects.filter(pk__in=address_ids) for reader in renderer_device_ids(address)
+    }
     return MutationFootprint(
-        device_ids=(device_id,),
+        device_ids=tuple(sorted({device_id, *readers})),
         source_rows=(
             SourceRow("dcim.device", device_id),
             *(SourceRow("ipam.ipaddress", address_id) for address_id in sorted(address_ids)),
