@@ -14,6 +14,7 @@ from django.test import TestCase
 
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
+from ._link_case import mark_link_served
 from .mixins import IntentPushDeliveryMixin
 
 
@@ -59,9 +60,10 @@ class _RPBase(IntentPushDeliveryMixin, TestCase):
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
         inst, _ = NSOInstance.objects.get_or_create(name="rp-inst", defaults={"adapter_instance_id": "rp-inst"})
-        return NSODeviceManagement.objects.create(
+        management = NSODeviceManagement.objects.create(
             device=self.device, nso_instance=inst, nso_device_name="nso-rp", adapter_device_id=adapter_device_id
         )
+        return mark_link_served(management, source_epoch=None)
 
     def _prefix_list(self, name="TESTNSO-PL"):
         from django.contrib.contenttypes.models import ContentType
@@ -641,6 +643,7 @@ class TestOwnershipCascade(_RPBase):
             nso_device_name="nso-rp-acquiring",
             adapter_device_id=197,
         )
+        mark_link_served(acquiring_management, source_epoch=None)
         payload = {
             "device_id": acquiring_device.pk,
             "routers": [
@@ -914,6 +917,7 @@ class TestOwnershipCascade(_RPBase):
             nso_device_name="rp-rename-dependent",
             adapter_device_id=1628,
         )
+        mark_link_served(dependent_mgmt, source_epoch=None)
         _save_without_push(
             NSORoutePolicyState(
                 management=dependent_mgmt,
@@ -974,6 +978,7 @@ class TestOwnershipCascade(_RPBase):
         other_mgmt = NSODeviceManagement.objects.create(
             device=other_dev, nso_instance=inst, nso_device_name="nso-rp-2", adapter_device_id=297
         )
+        mark_link_served(other_mgmt, source_epoch=None)
         _save_without_push(
             NSORoutePolicyState(
                 management=other_mgmt,
@@ -1028,6 +1033,7 @@ class TestOwnershipCascade(_RPBase):
             nso_device_name="nso-rp-imported-source",
             adapter_device_id=298,
         )
+        mark_link_served(other_management, source_epoch=None)
         _save_without_push(
             NSORoutePolicyState(
                 management=other_management,

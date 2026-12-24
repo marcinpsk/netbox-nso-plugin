@@ -23,6 +23,7 @@ from netbox_nso_plugin.reconcile import run_device_reconcile
 from ._adapter_http import _REAL_SESSION, make_response
 from ._authority_case import concurrent_writer
 from ._candidate_render_case import ACCEPTED_AT
+from ._link_case import mark_link_served
 from ._manual_capture_case import post_apply
 from ._outbox_case import make_managed, reset_renderer_audit_rotation, without_commit_drain
 from ._settlement_case import _evidence_generation
@@ -146,7 +147,7 @@ class TestLACPNativeTopology(_CascadeFlushMixin, IntentPushResetMixin, Transacti
             type(self.management).objects.filter(pk=self.management.pk).update(
                 manage_interfaces=True, manage_description=True, manage_enabled=True
             )
-            self.management.refresh_from_db()
+            mark_link_served(self.management, source_epoch=None)
             self.bundle_interface = Interface.objects.create(device=self.device, name="ae1", type="other")
             self.member_interfaces = [
                 Interface.objects.create(device=self.device, name=name, type="100gbase-x-qsfp28")

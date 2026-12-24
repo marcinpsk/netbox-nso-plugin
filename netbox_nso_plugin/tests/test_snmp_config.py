@@ -9,6 +9,7 @@ from dcim.models import Device, DeviceRole, DeviceType, Manufacturer, Platform, 
 from django.test import TestCase
 
 from ._adapter_http import make_session
+from ._link_case import mark_link_served
 from ._outbox_case import content_bulk_update
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin
@@ -115,12 +116,13 @@ class TestReconcileSnmpConfig(IntentPushResetMixin, TestCase):
             name="nso-test",
             adapter_instance_id="nso-test",
         )
-        return NSODeviceManagement.objects.create(
+        mgmt = NSODeviceManagement.objects.create(
             device=self.device,
             nso_instance=instance,
             nso_device_name="snmp-router-1",
             adapter_device_id=9,
         )
+        return mark_link_served(mgmt, adapter_device_id=9, source_epoch=None)
 
     def _set_ned(self, ned_id):
         from netbox_nso_plugin.models import NSOPlatformNedMapping

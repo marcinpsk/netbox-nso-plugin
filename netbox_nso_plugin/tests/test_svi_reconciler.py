@@ -10,6 +10,7 @@ from django.test import TestCase
 from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOSVIState
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
+from ._link_case import mark_link_served
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin
 
@@ -363,6 +364,7 @@ class TestSviWritePath(IntentPushResetMixin, TestCase):
         cls.management = NSODeviceManagement.objects.create(
             device=cls.device, nso_instance=cls.instance, nso_device_name="svi-sw-wp", adapter_device_id=42
         )
+        mark_link_served(cls.management, source_epoch=None)
 
     def _state(self, name="Vlan100", vid=100, status="imported"):
         from uuid import uuid4

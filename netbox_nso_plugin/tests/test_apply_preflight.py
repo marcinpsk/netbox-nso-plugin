@@ -18,6 +18,7 @@ from netbox_nso_plugin.apply_preflight import validate_preflight
 
 from ._adapter_http import make_apply_preflight as preflight_wire
 from ._adapter_http import make_response, make_session
+from ._link_case import mark_link_served
 from ._outbox_case import CFG, ReceiptAdapter, make_managed, own_vlan, without_commit_drain
 from ._settlement_adapter import FakeAdapter, LoopbackOnlySession
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
@@ -960,6 +961,7 @@ class TestApplyPreflightFlow(_CascadeFlushMixin, IntentPushResetMixin, Transacti
             self.mgmt.manage_interfaces = True
             self.mgmt.manage_description = True
             self.mgmt.save(update_fields=("manage_interfaces", "manage_description"))
+            mark_link_served(self.mgmt)
             iface = Interface.objects.create(
                 device=self.device, name="Ethernet1", type="1000base-t", description="placeholder desired"
             )
@@ -1012,6 +1014,7 @@ class TestApplyPreflightFlow(_CascadeFlushMixin, IntentPushResetMixin, Transacti
             self.mgmt.manage_interfaces = True
             self.mgmt.manage_description = True
             self.mgmt.save(update_fields=("manage_interfaces", "manage_description"))
+            mark_link_served(self.mgmt)
             interface = Interface.objects.create(
                 device=self.device, name="me0", type="1000base-t", description="placeholder desired"
             )

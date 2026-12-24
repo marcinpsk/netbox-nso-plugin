@@ -17,6 +17,7 @@ from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
 from ._authority_case import concurrent_writer
 from ._candidate_render_case import ACCEPTED_AT
+from ._link_case import mark_link_served
 from ._outbox_case import in_thread
 from .mixins import IntentPushDeliveryMixin, IntentPushResetMixin, _CascadeFlushMixin
 
@@ -35,12 +36,13 @@ class _VlanGreenfieldBase(IntentPushDeliveryMixin, TestCase):
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
         inst, _ = NSOInstance.objects.get_or_create(name="vg-inst", defaults={"adapter_instance_id": "vg-inst"})
-        return NSODeviceManagement.objects.create(
+        management = NSODeviceManagement.objects.create(
             device=device,
             nso_instance=inst,
             nso_device_name=f"nso-{device.name}",
             adapter_device_id=adapter_device_id,
         )
+        return mark_link_served(management, source_epoch=None)
 
     def _shared_vlan(self, vid=3366, name="testnso"):
         from ipam.models import VLAN, VLANGroup

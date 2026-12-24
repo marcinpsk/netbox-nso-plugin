@@ -29,6 +29,7 @@ from netbox_nso_plugin.delivery import deliver
 from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOSnmpHostState
 from netbox_nso_plugin.signals import snmp_host_push_blocker
 
+from ._link_case import mark_link_served
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin
 
@@ -45,7 +46,7 @@ class _HostBase(TestCase):
     def setUp(self):
         super().setUp()
         inst, _ = NSOInstance.objects.get_or_create(name="v3-inst", defaults={"adapter_instance_id": "v3-inst"})
-        self.mgmt = NSODeviceManagement.objects.get_or_create(
+        self.mgmt, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={
                 "nso_instance": inst,
@@ -53,7 +54,9 @@ class _HostBase(TestCase):
                 "adapter_device_id": 42,
                 "manage_snmp": True,
             },
-        )[0]
+        )
+        if created:
+            mark_link_served(self.mgmt, adapter_device_id=42, source_epoch=None)
 
 
 class TestSnmpV3HostPush(IntentPushResetMixin, _HostBase):

@@ -11,6 +11,7 @@ from ipam.models import VLAN, VLANGroup
 
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
+from ._link_case import mark_link_served
 from ._outbox_case import ReceiptAdapter, make_managed, without_commit_drain
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
@@ -52,6 +53,8 @@ class _SwBase(IntentPushResetMixin, TestCase):
         if mgmt.auto_apply != auto_apply:
             mgmt.auto_apply = auto_apply
             mgmt.save(update_fields=["auto_apply"])
+        if mgmt.adapter_device_id is not None:
+            mark_link_served(mgmt, source_epoch=None)
         return mgmt
 
     def _state(self, mgmt, mode="access", status="changed"):
@@ -116,6 +119,7 @@ class TestSwitchportWriterScheduling(_CascadeFlushMixin, IntentPushResetMixin, T
         self.device, self.mgmt = make_managed("switching-writer", 4217)
         self.mgmt.auto_apply = True
         self.mgmt.save(update_fields=["auto_apply"])
+        mark_link_served(self.mgmt, source_epoch=None)
         with without_commit_drain():
             group = VLANGroup.objects.create(name="switching-writer", slug="switching-writer")
             self.vlan = VLAN.objects.create(group=group, vid=10, name="MGMT")

@@ -24,6 +24,7 @@ from django.utils import timezone
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
 from ._adapter_http import make_session
+from ._link_case import mark_link_served
 from ._outbox_case import ReceiptAdapter, content_bulk_update, mirror_update, without_commit_drain
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushDeliveryMixin, IntentPushResetMixin, _CascadeFlushMixin
@@ -66,6 +67,7 @@ class LevelsTestBase(IntentPushDeliveryMixin, TestCase):
             adapter_device_id=cls.device.pk,
             manage_logging=True,
         )
+        mark_link_served(cls.mgmt, adapter_device_id=cls.device.pk, source_epoch=None)
 
     def _payload(self, local_levels=None, hosts=()):
         p = {"hosts": list(hosts), "last_refreshed_at": None, "refresh_source": "test"}
@@ -766,6 +768,7 @@ class TestLoggingLevelsApplyPush(_CascadeFlushMixin, IntentPushResetMixin, Trans
                 adapter_device_id=self.device.pk,
                 manage_logging=True,
             )
+            mark_link_served(self.mgmt, adapter_device_id=self.device.pk, source_epoch=None)
             self.row = acquire_overlay(
                 NSOLoggingLevelState, management=self.mgmt, status="accepted", accepted_at=timezone.now()
             )

@@ -15,6 +15,7 @@ from django.db import DatabaseError, close_old_connections, connection, transact
 from django.test import SimpleTestCase, TransactionTestCase
 from django.utils import timezone
 
+from ._link_case import mark_link_served
 from ._outbox_case import (
     ReceiptAdapter,
     entries,
@@ -1558,6 +1559,8 @@ class TestIntentRestoreResolvesEveryReceiptCase(_CascadeFlushMixin, IntentPushRe
         state = state_of(self.device, "vlan")
         assert state.push_seq == claim.push_seq
         assert state.claimed_at is None, "the restored live lease stranded the replay for ten minutes"
+        # The restore fences every link; serve it as the next link attempt would.
+        mark_link_served(self.mgmt)
         config, session = self.adapter.patches()
         with config, session:
             assert drain.drain_key(self.device.pk, "vlan") == drain.SUCCEEDED

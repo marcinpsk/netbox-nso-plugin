@@ -11,6 +11,7 @@ from django.test import TestCase, TransactionTestCase
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
 from ._candidate_render_case import ACCEPTED_AT
+from ._link_case import mark_link_served
 from ._outbox_case import ReceiptAdapter
 from ._ownership_case import acquire_overlay, save_overlay_fixture
 from .mixins import IntentPushDeliveryMixin, IntentPushResetMixin, _CascadeFlushMixin
@@ -47,6 +48,8 @@ class _LacpFixtures:
         if mgmt.auto_apply != auto_apply:
             mgmt.auto_apply = auto_apply
             mgmt.save(update_fields=["auto_apply"])
+        if mgmt.adapter_device_id is not None:
+            mark_link_served(mgmt, source_epoch=None)
         return mgmt
 
     def _bundle(self, mgmt, status="accepted", **fields):

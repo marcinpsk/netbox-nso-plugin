@@ -13,6 +13,7 @@ from ipam.models import VLAN
 from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOSubinterfaceState
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
+from ._link_case import mark_link_served
 from ._outbox_case import content_update, mirror_update
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin
@@ -568,6 +569,7 @@ class TestSubinterfaceWritePath(IntentPushResetMixin, TestCase):
         cls.management = NSODeviceManagement.objects.create(
             device=cls.device, nso_instance=cls.instance, nso_device_name="rtr-wp", adapter_device_id=42
         )
+        mark_link_served(cls.management, source_epoch=None)
         cls.parent = Interface.objects.create(device=cls.device, name="ge-0/0/0", type="1000base-t")
 
     def _state(self, name="ge-0/0/0.100", dot1q=100, status="imported"):

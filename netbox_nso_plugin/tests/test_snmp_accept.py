@@ -12,6 +12,7 @@ from netbox_nso_plugin.ownership_grants import OwnershipGrant
 from netbox_nso_plugin.vault_refs import secret_fingerprint
 
 from ._adapter_http import make_session
+from ._link_case import mark_link_served
 from ._outbox_case import without_commit_drain
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushDeliveryMixin, IntentPushResetMixin, _CascadeFlushMixin
@@ -45,7 +46,7 @@ class _SnmpBase(IntentPushDeliveryMixin, TestCase):
         inst, _ = NSOInstance.objects.get_or_create(
             name="snmp-acc-inst", defaults={"adapter_instance_id": "snmp-acc-inst"}
         )
-        return NSODeviceManagement.objects.get_or_create(
+        mgmt, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={
                 "nso_instance": inst,
@@ -53,7 +54,10 @@ class _SnmpBase(IntentPushDeliveryMixin, TestCase):
                 "adapter_device_id": adapter_device_id,
                 "manage_snmp": True,
             },
-        )[0]
+        )
+        if created and adapter_device_id is not None:
+            mark_link_served(mgmt, adapter_device_id=adapter_device_id, source_epoch=None)
+        return mgmt
 
     def _community(self, mgmt, status="imported", vault_ref=""):
         from netbox_nso_plugin.models import NSOSnmpCommunityState
