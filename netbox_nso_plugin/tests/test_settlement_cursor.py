@@ -766,12 +766,13 @@ class TestDurableStallAcrossProcesses(_SettlementCase):
     """Unresolved evidence survives a real process boundary."""
 
     def _run_consumer(self, device_id: int, passes: int):
-        # The child names the test database directly, under the standard settings: the isolated
-        # harness refuses to build a settings module whose live NAME is already the test name.
+        # The child names the test database directly: ``isolated_test_settings`` refuses a live
+        # NAME that is already the test name.
         env = dict(os.environ)
         env.pop("TEST_DB_NAME", None)
         env["DB_NAME"] = connection.settings_dict["NAME"]
-        env["DJANGO_SETTINGS_MODULE"] = "netbox.settings"
+        env["DJANGO_SETTINGS_MODULE"] = "redis_isolated_settings"
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, sys.path))
         return subprocess.run(  # noqa: S603 — a fixed argv, no shell
             [
                 sys.executable,
