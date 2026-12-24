@@ -389,7 +389,6 @@ def run_link(management_pk: int, *, deadline: float, budget: RetirementBudget | 
     *budget* bounds the retirement sends of a periodic run; other callers send without a bound.
     """
     from .deployment import DeploymentQuiesced
-    from .jobs import skipped_on_lock_timeout
 
     if not _run_management_retirements(management_pk, deadline=deadline, budget=budget):
         _stamp_attempt(management_pk)
@@ -403,9 +402,7 @@ def run_link(management_pk: int, *, deadline: float, budget: RetirementBudget | 
     answer = _send(claimed)
     run, freed = _record_or_report(claimed, answer)
     if freed is not None:
-        # The link is recorded: a held waiting row keeps its backoff, and the attempt still reports its result.
-        with skipped_on_lock_timeout(f"Link of management row {management_pk} kept the backoff of a waiting row"):
-            _free_identity(freed, exclude_pk=management_pk)
+        _free_identity(freed, exclude_pk=management_pk)
     if run.result is LinkResult.LINKED and run.recorded and in_web_request():
         _kick_outbox(claimed.device_id)
     return run
@@ -646,7 +643,11 @@ def _sent_result(answer: _Answer) -> LinkResult:
 
 
 def _free_identity(identity: tuple, *, exclude_pk: int | None = None) -> None:
-    """Let rows that wait for a freed NSO identity retry on the next pass."""
+    """Let rows that wait for a freed NSO identity retry on the next pass.
+
+    The link that freed the identity is already recorded: a held row keeps its backoff, and the others still retry.
+    """
+    from .jobs import skipped_on_lock_timeout
     from .models import NSODeviceManagement
 
     instance_id, device_name = identity
@@ -657,8 +658,9 @@ def _free_identity(identity: tuple, *, exclude_pk: int | None = None) -> None:
     )
     if exclude_pk is not None:
         rows = rows.exclude(pk=exclude_pk)
-    for row in rows:
-        _write(row, link_retry_at=None)
+    for row in rows.order_by("pk"):
+        with skipped_on_lock_timeout(f"Freed identity kept the backoff of management row {row.pk}"):
+            _write(row, link_retry_at=None)
 
 
 def _kick_outbox(device_id: int) -> None:

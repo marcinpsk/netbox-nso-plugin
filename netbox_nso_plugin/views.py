@@ -3882,9 +3882,13 @@ class NSOAdapterLinkRetryView(AuthorizedView):
         try:
             # The attempt budget bounds the lock waits too, also when the database sets no lock timeout.
             with lock_waits_until(deadline):
-                link_runner.request_link(mgmt.pk)
-                requested = True
-                run = link_runner.run_link(mgmt.pk, deadline=deadline)
+                requested = link_runner.request_link(mgmt.pk) is not None
+                # A row deleted after the authorization has no demand to run; the periodic pass retires its device.
+                run = (
+                    link_runner.run_link(mgmt.pk, deadline=deadline)
+                    if requested
+                    else link_runner.LinkRun(link_runner.LinkResult.GONE, True)
+                )
         except OperationalError as exc:
             if not lock_wait_timed_out(exc):
                 raise

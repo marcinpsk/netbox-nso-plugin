@@ -437,20 +437,60 @@ class TestRetryRecordFailure(_CascadeFlushMixin, TransactionTestCase):
         self.assertEqual(self.adapter.link_requests(), [])
 
     def test_a_held_waiting_row_does_not_hide_a_recorded_link(self):
-        """A rekey frees the old identity; a held row that waits for it keeps its backoff, and Retry reports the link."""
+        """A rekey frees the old identity: a held waiting row keeps its backoff, the next one retries, Retry reports the link."""
         from ._outbox_case import HeldRowLock
 
         link_runner.run_link(self.row.pk, deadline=time.monotonic() + 30)
         NSODeviceManagement.objects.filter(pk=self.row.pk).update(nso_device_name="viewsrec-node-b")
-        waiting = manage(make_device("viewsrec", 2), instance=self.row.nso_instance, name="viewsrec-node")
-        self.assertEqual(link_runner.run_link(waiting.pk, deadline=time.monotonic() + 30).result.name, "REFUSED")
+        held, free = (
+            manage(make_device("viewsrec", index), instance=self.row.nso_instance, name="viewsrec-node")
+            for index in (2, 3)
+        )
+        for waiting in (held, free):
+            self.assertEqual(link_runner.run_link(waiting.pk, deadline=time.monotonic() + 30).result.name, "REFUSED")
+        self.assertLess(held.pk, free.pk, "the held row must come first in the loop")
         url = reverse("plugins:netbox_nso_plugin:nsodevicemanagement_link_retry", args=[self.row.pk])
-        with HeldRowLock(waiting), patch.object(link_runner, "LINK_ATTEMPT_BUDGET_SECONDS", 1):
+        with HeldRowLock(held), patch.object(link_runner, "LINK_ATTEMPT_BUDGET_SECONDS", 1):
             response = self.client.post(url)
         self.assertEqual(response.status_code, 302)
         self.assertEqual(_messages(response), ["Device linked to the adapter."])
         self.assertTrue(NSODeviceManagement.objects.get(pk=self.row.pk).link_ready)
-        self.assertIsNotNone(NSODeviceManagement.objects.get(pk=waiting.pk).link_retry_at)
+        self.assertIsNotNone(NSODeviceManagement.objects.get(pk=held.pk).link_retry_at)
+        self.assertIsNone(NSODeviceManagement.objects.get(pk=free.pk).link_retry_at)
+
+    def test_a_row_deleted_after_the_authorization_runs_no_attempt(self):
+        """The deletion leaves a retirement; a held retirement cannot make Retry claim that it requested a link."""
+        import contextlib
+
+        from netbox_nso_plugin.models import NSOLinkRetirement
+
+        from ._outbox_case import HeldRowLock
+
+        link_runner.run_link(self.row.pk, deadline=time.monotonic() + 30)
+        real_request = link_runner.request_link
+        holds = contextlib.ExitStack()
+        self.addCleanup(holds.close)
+
+        def delete_then_request(management_pk):
+            NSODeviceManagement.objects.get(pk=management_pk).delete()
+            holds.enter_context(HeldRowLock(NSOLinkRetirement.objects.get(management_key=management_pk)))
+            return real_request(management_pk)
+
+        url = reverse("plugins:netbox_nso_plugin:nsodevicemanagement_link_retry", args=[self.row.pk])
+        with (
+            patch.object(link_runner, "request_link", side_effect=delete_then_request),
+            patch.object(link_runner, "LINK_ATTEMPT_BUDGET_SECONDS", 1),
+        ):
+            response = self.client.post(url)
+        holds.close()
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(
+            _messages(response),
+            [
+                "The NSO management record of this device was deleted during the link attempt, "
+                "so NetBox saved no result."
+            ],
+        )
 
 
 class TestLinkDisplay(_ViewCase):
