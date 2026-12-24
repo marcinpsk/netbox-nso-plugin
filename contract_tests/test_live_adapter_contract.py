@@ -53,8 +53,6 @@ def test_generation_wire_keys_match_the_live_adapter_contract():
 
     # The preflight dry-runs the selection, so this test needs an NSO that answers it.
     with _live_client() as client, fake_nso(), _devices(client, 1) as (device_id,):
-        # The link admits a sync job, and the preflight refuses a device that has a queued or running job.
-        _wait_until_idle(client, device_id, "the sync job of its link")
         prepared = client.apply_lag_config(
             device_id,
             [{"name": "Port-channel1", "lag_id": 1, "members": []}],
@@ -69,6 +67,7 @@ def test_generation_wire_keys_match_the_live_adapter_contract():
         assert preflight["status"] == "ready", preflight
         admitted = client.trigger_apply(device_id, attempt_id, selected, preflight["preflight_identity"])
         assert admitted["outcome"] == "promoted"
+        apply_job_id = admitted["job_id"]
 
         evidence = client.get_deployment_evidence(device_id, [attempt_id])
         assert len(evidence["attempts"]) == 1
@@ -80,17 +79,20 @@ def test_generation_wire_keys_match_the_live_adapter_contract():
         assert listed
         assert all(set(generation) == GENERATION_RESPONSE_FIELDS for generation in listed)
 
-        _wait_until_idle(client, device_id, "its Apply job")
+        _wait_for_job(client, apply_job_id, "the Apply job")
 
 
-def _wait_until_idle(client, device_id, what):
-    """Wait until the adapter device has no queued or running job."""
+def _wait_for_job(client, job_id, what):
+    """Wait until the adapter job *job_id* is terminal and return it."""
     deadline = time.monotonic() + 60
+    status = None
     while time.monotonic() < deadline:
-        if all(job["status"] not in {"queued", "running"} for job in client.list_jobs(device_id)):
-            return
+        job = client.get_job(job_id)
+        status = job["status"]
+        if status in {"succeeded", "failed"}:
+            return job
         time.sleep(0.5)
-    raise AssertionError(f"the live adapter did not finish {what} within 60s")
+    raise AssertionError(f"{what} (adapter job {job_id}) is not terminal within 60s; last status: {status}")
 
 
 @contextmanager
@@ -187,6 +189,8 @@ def _entry(route_id, generation, **overrides):
 
 # The control_link_seq each linked contract device answered with; an intent PUT carries it.
 _CONTROL_LINK_SEQ: dict[int, int] = {}
+# The terminal sync job each linked contract device's link admitted.
+_LINK_SYNC_JOB: dict[int, dict] = {}
 
 
 def _put_static_routes(client, push_seq, device_id, routes):
@@ -249,10 +253,15 @@ def _devices(client, count):
             linked = client.link_device(netbox_device_id, body, link_seq=seq + index)
             made.append((netbox_device_id, linked))
             _CONTROL_LINK_SEQ[linked["device_id"]] = linked["control_link_seq"]
+            # The Apply preflight refuses a device with a queued or running job, so every test starts settled.
+            _LINK_SYNC_JOB[linked["device_id"]] = _wait_for_job(
+                client, linked["sync_job_id"], f"the sync job of the link of adapter device {linked['device_id']}"
+            )
         yield [linked["device_id"] for _netbox_device_id, linked in made]
     finally:
         for index, (netbox_device_id, linked) in enumerate(made):
             _CONTROL_LINK_SEQ.pop(linked["device_id"], None)
+            _LINK_SYNC_JOB.pop(linked["device_id"], None)
             retirement = {
                 "retirement_id": netbox_device_id,
                 "management_key": netbox_device_id,
@@ -354,10 +363,9 @@ def test_the_ordered_settlement_feed_contract():
     jobs the adapter sequenced itself.
     """
     with _live_client() as client, _devices(client, 1) as (device_id,):
-        # The link admits a sync job of its own: let it settle, and start the cursor after it.
-        _wait_until_idle(client, device_id, "the sync job of its link")
-        linked, _ = client.get_settlement_feed(device_id, after_settle_seq=0, limit=100)
-        base = linked[-1]["settle_seq"] if linked else 0
+        # The link admits a sync job of its own, so the cursor starts after it.
+        base = _LINK_SYNC_JOB[device_id]["settle_seq"]
+        assert isinstance(base, int), _LINK_SYNC_JOB[device_id]
         first = _settle(client, device_id, previously=base)
         second = _settle(client, device_id, previously=first["settle_seq"])
 
