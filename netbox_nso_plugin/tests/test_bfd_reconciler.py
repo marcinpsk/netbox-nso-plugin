@@ -5,6 +5,7 @@
 from dcim.models import Device, DeviceRole, DeviceType, Interface, Manufacturer, Platform, Site
 from django.test import TestCase
 
+from ._link_case import mark_link_served
 from ._outbox_case import content_update
 from ._ownership_case import acquire_overlay, save_overlay_fixture
 from .mixins import IntentPushResetMixin
@@ -122,6 +123,7 @@ class TestBfdWritePath(IntentPushResetMixin, TestCase):
         cls.management = NSODeviceManagement.objects.create(
             device=cls.device, nso_instance=cls.instance, nso_device_name="bfd-router-wp", adapter_device_id=88
         )
+        mark_link_served(cls.management, source_epoch=None)
 
     def test_reconcile_creates_overlay_imported(self):
         from netbox_nso_plugin.bfd_reconciler import reconcile_bfd

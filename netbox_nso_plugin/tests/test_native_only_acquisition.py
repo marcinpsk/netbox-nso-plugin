@@ -43,6 +43,7 @@ from netbox_nso_plugin.reconcile import run_device_reconcile
 from netbox_nso_plugin.renderer_audit import audit_renderer_fleet
 
 from ._adapter_http import make_response
+from ._link_case import mark_link_served
 from ._manual_capture_case import post_apply
 from ._outbox_case import make_managed, reset_renderer_audit_rotation, without_commit_drain
 from ._ownership_case import acquire_overlay
@@ -305,7 +306,7 @@ class TestNativeOnlyAcquisition(_CascadeFlushMixin, IntentPushResetMixin, Transa
             manage_bgp=True,
             manage_redistribution=True,
         )
-        management.refresh_from_db()
+        mark_link_served(management)
         self.adapter.scope["attributes"] = ["description", "enabled"]
         return device, management
 
@@ -370,6 +371,7 @@ class TestNativeOnlyAcquisition(_CascadeFlushMixin, IntentPushResetMixin, Transa
             address = IPAddress.objects.create(pk=198, address="198.18.0.101/24", assigned_object=me0)
             device.primary_ip4 = address
             device.save(update_fields=("platform", "primary_ip4"))
+            mark_link_served(management)
         self.adapter.primary_ip = "198.18.0.101"
         self.adapter.documents["interfaces-doc"] = {
             "interfaces": [{"name": name, "attrs": {}} for name in ("lo0.0", "vme.0", "ae50.99", "ae99.99")]

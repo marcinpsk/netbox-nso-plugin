@@ -7,6 +7,7 @@ from unittest.mock import patch
 from dcim.models import Device, DeviceRole, DeviceType, Manufacturer, Site
 from django.test import TestCase
 
+from ._link_case import mark_link_served
 from ._ownership_case import acquire_overlay, save_overlay_fixture
 from .mixins import IntentPushDeliveryMixin, IntentPushResetMixin
 
@@ -29,7 +30,7 @@ class TestPushL2SapIntentForDevice(IntentPushResetMixin, TestCase):
             name="l2-sig-inst",
             defaults={"adapter_instance_id": "l2-sig-inst"},
         )
-        return NSODeviceManagement.objects.get_or_create(
+        management, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={
                 "nso_instance": inst,
@@ -37,7 +38,10 @@ class TestPushL2SapIntentForDevice(IntentPushResetMixin, TestCase):
                 "adapter_device_id": adapter_device_id,
                 "manage_l2": True,
             },
-        )[0]
+        )
+        if created and management.adapter_device_id is not None:
+            mark_link_served(management, source_epoch=None)
+        return management
 
     def _make_state(self, mgmt, service_name="TL", sap_id="lag-60:3999", status="accepted"):
         from netbox_nso_plugin.models import NSOL2SapState
@@ -136,7 +140,7 @@ class TestOnL2SapStateSave(IntentPushDeliveryMixin, TestCase):
             name="l2-save-inst",
             defaults={"adapter_instance_id": "l2-save-inst"},
         )
-        return NSODeviceManagement.objects.get_or_create(
+        management, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={
                 "nso_instance": inst,
@@ -144,7 +148,10 @@ class TestOnL2SapStateSave(IntentPushDeliveryMixin, TestCase):
                 "adapter_device_id": 99,
                 "manage_l2": True,
             },
-        )[0]
+        )
+        if created and management.adapter_device_id is not None:
+            mark_link_served(management, source_epoch=None)
+        return management
 
     def test_foreign_save_does_not_trigger_intent_push(self):
         """A foreign overlay save is not ownership evidence."""

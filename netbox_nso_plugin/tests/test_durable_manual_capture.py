@@ -31,6 +31,7 @@ from netbox_nso_plugin.models import (
 from netbox_nso_plugin.refusal_registry import OVERLAYS
 
 from ._adapter_http import make_evidence_envelope, make_response
+from ._link_case import mark_link_served
 from ._manual_capture_case import post_apply
 from ._outbox_case import (
     ReceiptAdapter,
@@ -132,6 +133,7 @@ class TestDurableManualCapture(_CascadeFlushMixin, IntentPushResetMixin, Transac
         with without_commit_drain(), transaction.atomic():
             self.management.manage_description = True
             self.management.save(update_fields=["manage_description"])
+            mark_link_served(self.management)
             interface = Interface.objects.create(
                 device=self.device, name="Port-channel17", type="lag", mtu=9000, description="Desired description"
             )

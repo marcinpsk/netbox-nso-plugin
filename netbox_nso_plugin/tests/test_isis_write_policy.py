@@ -18,6 +18,7 @@ from django.test import TestCase
 
 from netbox_nso_plugin.isis_write_policy import ISIS_CHILD_NOTES, ISIS_PUSHED_FIELDS, ISIS_READ_ONLY_FIELDS
 
+from ._link_case import mark_link_served
 from ._ownership_case import update_or_acquire_overlay
 from .mixins import IntentPushResetMixin
 
@@ -36,10 +37,13 @@ class _IsisPolicyBase(IntentPushResetMixin, TestCase):
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
         inst, _ = NSOInstance.objects.get_or_create(name="iwp-inst", defaults={"adapter_instance_id": "iwp-inst"})
-        return NSODeviceManagement.objects.get_or_create(
+        management, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={"nso_instance": inst, "nso_device_name": "iwp-dev", "adapter_device_id": self.device.pk},
-        )[0]
+        )
+        if created and management.adapter_device_id is not None:
+            mark_link_served(management, source_epoch=None)
+        return management
 
 
 class TestRegistryMatchesRealPush(_IsisPolicyBase):

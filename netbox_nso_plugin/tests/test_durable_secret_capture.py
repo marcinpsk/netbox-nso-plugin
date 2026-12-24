@@ -33,6 +33,7 @@ from netbox_nso_plugin.models import (
     NSORoutePolicyState,
 )
 
+from ._link_case import mark_link_served
 from ._manual_capture_case import post_apply
 from ._outbox_case import ReceiptAdapter, make_managed, mirror_update, without_commit_drain
 from ._ownership_case import acquire_bgp_router, acquire_overlay
@@ -197,6 +198,7 @@ class TestDurableSecretCapture(_CascadeFlushMixin, IntentPushResetMixin, Transac
         with without_commit_drain(), transaction.atomic():
             self.management.manage_description = True
             self.management.save(update_fields=("manage_description",))
+            mark_link_served(self.management)
             interface = Interface.objects.create(
                 device=self.device, name="Ethernet17", type="1000base-t", description="Desired description"
             )

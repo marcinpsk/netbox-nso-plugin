@@ -11,6 +11,7 @@ from __future__ import annotations
 from dcim.models import Device, DeviceRole, DeviceType, Manufacturer, Site
 from django.test import TestCase
 
+from ._link_case import mark_link_served
 from ._ownership_case import update_or_acquire_overlay
 from .mixins import IntentPushResetMixin
 
@@ -36,6 +37,7 @@ class TestIsisIntentPush(IntentPushResetMixin, TestCase):
             device=self.device,
             defaults={"nso_instance": inst, "nso_device_name": "ii-dev", "adapter_device_id": self.device.pk},
         )[0]
+        mark_link_served(mgmt, source_epoch=None)
         # Create within suppression so the save() itself doesn't push.
         with (
             content_mutation(

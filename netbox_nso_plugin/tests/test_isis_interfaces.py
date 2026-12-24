@@ -12,6 +12,7 @@ from django.test import TestCase
 from django.test.utils import isolate_apps
 
 from ._adapter_http import make_session
+from ._link_case import mark_link_served
 from ._ownership_case import acquire_overlay, save_overlay_fixture
 from .mixins import IntentPushDeliveryMixin
 
@@ -139,14 +140,17 @@ class TestReconcileIsisInterfaces(IntentPushDeliveryMixin, TestCase):
             name="isis-test-inst",
             defaults={"adapter_instance_id": "isis-test-inst"},
         )
-        return NSODeviceManagement.objects.get_or_create(
+        management, created = NSODeviceManagement.objects.get_or_create(
             device=device,
             defaults={
                 "nso_instance": inst,
                 "nso_device_name": "isis-dev",
                 "adapter_device_id": device.pk,
             },
-        )[0]
+        )
+        if created and management.adapter_device_id is not None:
+            mark_link_served(management, source_epoch=None)
+        return management
 
     def _entry(self, iface_name="GigabitEthernet0/0", af="ipv4", **kwargs):
         base = {
@@ -1306,10 +1310,13 @@ class TestReconcileIsisProcess(TestCase):
         inst, _ = NSOInstance.objects.get_or_create(
             name="isis-proc-inst", defaults={"adapter_instance_id": "isis-proc-inst"}
         )
-        return NSODeviceManagement.objects.get_or_create(
+        management, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={"nso_instance": inst, "nso_device_name": "isis-proc-dev", "adapter_device_id": self.device.pk},
-        )[0]
+        )
+        if created and management.adapter_device_id is not None:
+            mark_link_served(management, source_epoch=None)
+        return management
 
     def test_empty_process_tag_creates_row(self):
         """Junos' default IS-IS instance has process_tag='' — it must still be stored."""
@@ -2149,10 +2156,13 @@ class TestReconcileIsisInterfaceLevels(TestCase):
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
         inst, _ = NSOInstance.objects.get_or_create(name="il2-inst", defaults={"adapter_instance_id": "il2-inst"})
-        return NSODeviceManagement.objects.get_or_create(
+        management, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={"nso_instance": inst, "nso_device_name": "il2-dev", "adapter_device_id": self.device.pk},
-        )[0]
+        )
+        if created and management.adapter_device_id is not None:
+            mark_link_served(management, source_epoch=None)
+        return management
 
     def test_interface_levels_reconciled(self):
         self._make_mgmt()

@@ -16,6 +16,7 @@ from django.test import TransactionTestCase
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
 from ._candidate_render_case import ACCEPTED_AT
+from ._link_case import mark_link_served
 from ._manual_capture_case import post_apply
 from ._outbox_case import ReceiptAdapter, make_managed, without_commit_drain
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
@@ -531,6 +532,7 @@ class TestSwitchingRootPreparation(_CascadeFlushMixin, IntentPushResetMixin, Tra
                                 retained = create(f"{prefix}{index + 100}")
                                 self.management.auto_apply = True
                                 self.management.save(update_fields=["auto_apply"])
+                                mark_link_served(self.management, source_epoch=None)
                                 changed = copy.copy(retained.interface)
                                 changed.name = f"{prefix}{index + 200}"
                                 with renderer_writes(
@@ -1194,6 +1196,7 @@ class TestSwitchingRootPreparation(_CascadeFlushMixin, IntentPushResetMixin, Tra
         retained = self._bundle("Port-channel6")
         self.management.auto_apply = True
         self.management.save(update_fields=["auto_apply"])
+        mark_link_served(self.management, source_epoch=None)
         unowned = copy.copy(detached)
         unowned.status = "changed"
         plan = RendererMutationPlan.build(
@@ -1237,6 +1240,7 @@ class TestSwitchingRootPreparation(_CascadeFlushMixin, IntentPushResetMixin, Tra
         detached = self._switchport("Ethernet67")
         self.management.auto_apply = True
         self.management.save(update_fields=["auto_apply"])
+        mark_link_served(self.management, source_epoch=None)
         config, session = self.adapter.patches()
         with (
             config,
@@ -1298,6 +1302,7 @@ class TestSwitchingRootPreparation(_CascadeFlushMixin, IntentPushResetMixin, Tra
         retained = self._switchport("Ethernet70")
         self.management.auto_apply = True
         self.management.save(update_fields=["auto_apply"])
+        mark_link_served(self.management, source_epoch=None)
 
         config, session = self.adapter.patches()
         with config, session:

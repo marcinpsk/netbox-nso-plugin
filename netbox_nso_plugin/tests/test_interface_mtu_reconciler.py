@@ -15,6 +15,7 @@ from django.utils import timezone
 from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOInterfaceMtuState
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
+from ._link_case import mark_link_served
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin
 
@@ -586,6 +587,7 @@ class TestInterfaceMtuWritePath(IntentPushResetMixin, TestCase):
         cls.management = NSODeviceManagement.objects.create(
             device=cls.device, nso_instance=cls.instance, nso_device_name="rtr-mtuwp", adapter_device_id=77
         )
+        mark_link_served(cls.management, source_epoch=None)
         # `mtu` is the native anchor the MTU binding reads. Only this class sets it: the
         # reconciler class above asserts what a device read CREATES, and seeding it there
         # would pre-answer the question those cases ask.

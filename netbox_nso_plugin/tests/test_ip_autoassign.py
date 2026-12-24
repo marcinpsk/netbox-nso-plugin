@@ -20,6 +20,7 @@ from django.db import connections
 from django.test import TestCase, TransactionTestCase
 from ipam.models import IPAddress, IPRange, Prefix, Role
 
+from ._link_case import mark_link_served
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushDeliveryMixin, IntentPushResetMixin, _CascadeFlushMixin
 
@@ -158,12 +159,13 @@ class TestAutoAssignIP(IntentPushDeliveryMixin, TestCase):
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
         nso = NSOInstance.objects.create(name="test-nso", adapter_instance_id="test-nso-inst")
-        return NSODeviceManagement.objects.create(
+        management = NSODeviceManagement.objects.create(
             device=self.device,
             nso_instance=nso,
             nso_device_name="alloc-router",
             adapter_device_id=1,
         )
+        return mark_link_served(management, source_epoch=None)
 
     def test_loopback_allocates_from_loopback_pool(self):
         from netbox_nso_plugin import delivery
@@ -1145,12 +1147,13 @@ class TestAutoAssignIPP2P(TestCase):
             name="test-nso",
             defaults={"adapter_instance_id": "test-nso-p2p"},
         )
-        return NSODeviceManagement.objects.create(
+        management = NSODeviceManagement.objects.create(
             device=device,
             nso_instance=inst,
             nso_device_name=name,
             adapter_device_id=device.pk,
         )
+        return mark_link_served(management, source_epoch=None)
 
     def test_p2p_allocates_two_ips(self):
         from extras.models import Tag
@@ -1486,9 +1489,10 @@ class TestP2PAllocationFailureCleanup(TestCase):
         inst, _ = NSOInstance.objects.get_or_create(
             name="test-nso-fail", defaults={"adapter_instance_id": "test-nso-fail"}
         )
-        return NSODeviceManagement.objects.create(
+        management = NSODeviceManagement.objects.create(
             device=device, nso_instance=inst, nso_device_name=name, adapter_device_id=device.pk
         )
+        return mark_link_served(management, source_epoch=None)
 
     def _p2p_pair(self):
         from extras.models import Tag

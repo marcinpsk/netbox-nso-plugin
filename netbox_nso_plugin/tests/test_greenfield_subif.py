@@ -18,6 +18,7 @@ from django.urls import reverse
 
 from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOSubinterfaceState
 
+from ._link_case import mark_link_served
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin
 
@@ -34,6 +35,7 @@ class TestGreenfieldSubinterfaceState(IntentPushResetMixin, TestCase):
         cls.mgmt = NSODeviceManagement.objects.create(
             device=cls.device, nso_instance=nso, nso_device_name="gf-sw01", adapter_device_id=402
         )
+        mark_link_served(cls.mgmt, source_epoch=None)
         cls.parent = Interface.objects.create(device=cls.device, name="ae99", type="lag")
 
     def test_creating_routed_subif_does_not_acquire_ownership(self):

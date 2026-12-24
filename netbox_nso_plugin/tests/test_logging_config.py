@@ -7,6 +7,7 @@ from unittest.mock import patch
 from dcim.models import Device, DeviceRole, DeviceType, Manufacturer, Platform, Site
 from django.test import TestCase
 
+from ._link_case import mark_link_served
 from ._outbox_case import content_bulk_update
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin
@@ -29,10 +30,13 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
         inst, _ = NSOInstance.objects.get_or_create(name="log-inst", defaults={"adapter_instance_id": "log-inst"})
-        return NSODeviceManagement.objects.get_or_create(
+        mgmt, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={"nso_instance": inst, "nso_device_name": "log-dev", "adapter_device_id": self.device.pk},
-        )[0]
+        )
+        if created:
+            mark_link_served(mgmt, adapter_device_id=self.device.pk, source_epoch=None)
+        return mgmt
 
     def _payload(self, *hosts):
         return {"hosts": list(hosts), "last_refreshed_at": None, "refresh_source": "test"}

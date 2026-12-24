@@ -10,6 +10,7 @@ from dcim.models import Device, DeviceRole, DeviceType, Manufacturer, Site
 from django.test import TestCase
 
 from ._adapter_http import make_session
+from ._link_case import mark_link_served
 from ._outbox_case import content_update
 from ._ownership_case import acquire_bgp_router, acquire_overlay, save_overlay_fixture
 from .mixins import IntentPushResetMixin
@@ -118,14 +119,17 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
             name="bgp-test-inst",
             defaults={"adapter_instance_id": "bgp-test-inst"},
         )
-        return NSODeviceManagement.objects.get_or_create(
+        management, created = NSODeviceManagement.objects.get_or_create(
             device=device,
             defaults={
                 "nso_instance": inst,
                 "nso_device_name": "bgp-dev",
                 "adapter_device_id": device.pk,
             },
-        )[0]
+        )
+        if created and management.adapter_device_id is not None:
+            mark_link_served(management, source_epoch=None)
+        return management
 
     def _peer_entry(self, peer_address="10.0.0.2", remote_as="65200", **kwargs):
         entry = {

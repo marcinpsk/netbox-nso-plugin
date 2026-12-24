@@ -28,6 +28,7 @@ from netbox_nso_plugin.adapter_client import AdapterError
 from netbox_nso_plugin.models import NSOInstance, NSOPlatformNedMapping
 
 from ._adapter_http import make_response
+from ._link_case import mark_link_served
 from ._outbox_case import mirror_update, open_provision_attempt
 from .test_django_views import ViewTestBase
 
@@ -152,9 +153,7 @@ class TestAdapterErrorEnvelopeInResponses(_UnreachableAdapterMixin, ViewTestBase
     @classmethod
     def setUpTestData(cls):
         super().setUpTestData()
-        # A suppressed mirror write, so the post_save adapter push does not fire during fixture setup.
-        mirror_update(cls.mgmt, adapter_device_id=4242)
-        cls.mgmt.refresh_from_db()
+        mark_link_served(cls.mgmt, adapter_device_id=4242, source_epoch=None)
 
     def _url(self, name, **kwargs):
         return reverse(f"plugins:netbox_nso_plugin:{name}", kwargs=kwargs)
