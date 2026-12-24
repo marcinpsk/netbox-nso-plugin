@@ -354,10 +354,14 @@ def test_the_ordered_settlement_feed_contract():
     jobs the adapter sequenced itself.
     """
     with _live_client() as client, _devices(client, 1) as (device_id,):
-        first = _settle(client, device_id)
+        # The link admits a sync job of its own: let it settle, and start the cursor after it.
+        _wait_until_idle(client, device_id, "the sync job of its link")
+        linked, _ = client.get_settlement_feed(device_id, after_settle_seq=0, limit=100)
+        base = linked[-1]["settle_seq"] if linked else 0
+        first = _settle(client, device_id, previously=base)
         second = _settle(client, device_id, previously=first["settle_seq"])
 
-        page, incarnation = client.get_settlement_feed(device_id, after_settle_seq=0, limit=100)
+        page, incarnation = client.get_settlement_feed(device_id, after_settle_seq=base, limit=100)
         assert incarnation, "the cursor epoch cannot be compared without X-Store-Incarnation"
         assert [job["id"] for job in page] == [first["id"], second["id"]], "the feed is not in commit order"
         assert all(isinstance(job["settle_seq"], int) for job in page), page
