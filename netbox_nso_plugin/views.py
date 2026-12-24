@@ -3874,14 +3874,17 @@ class NSOAdapterLinkRetryView(AuthorizedView):
         from django.db import OperationalError
 
         from . import link_runner
-        from .jobs import lock_wait_timed_out
+        from .jobs import lock_wait_timed_out, lock_waits_until
 
         mgmt = self.target.management
+        deadline = time.monotonic() + link_runner.LINK_ATTEMPT_BUDGET_SECONDS
         requested = False
         try:
-            link_runner.request_link(mgmt.pk)
-            requested = True
-            run = link_runner.run_link(mgmt.pk, deadline=time.monotonic() + link_runner.LINK_ATTEMPT_BUDGET_SECONDS)
+            # The attempt budget bounds the lock waits too, also when the database sets no lock timeout.
+            with lock_waits_until(deadline):
+                link_runner.request_link(mgmt.pk)
+                requested = True
+                run = link_runner.run_link(mgmt.pk, deadline=deadline)
         except OperationalError as exc:
             if not lock_wait_timed_out(exc):
                 raise

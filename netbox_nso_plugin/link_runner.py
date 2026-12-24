@@ -389,6 +389,7 @@ def run_link(management_pk: int, *, deadline: float, budget: RetirementBudget | 
     *budget* bounds the retirement sends of a periodic run; other callers send without a bound.
     """
     from .deployment import DeploymentQuiesced
+    from .jobs import skipped_on_lock_timeout
 
     if not _run_management_retirements(management_pk, deadline=deadline, budget=budget):
         _stamp_attempt(management_pk)
@@ -402,7 +403,9 @@ def run_link(management_pk: int, *, deadline: float, budget: RetirementBudget | 
     answer = _send(claimed)
     run, freed = _record_or_report(claimed, answer)
     if freed is not None:
-        _free_identity(freed, exclude_pk=management_pk)
+        # The link is recorded: a held waiting row keeps its backoff, and the attempt still reports its result.
+        with skipped_on_lock_timeout(f"Link of management row {management_pk} kept the backoff of a waiting row"):
+            _free_identity(freed, exclude_pk=management_pk)
     if run.result is LinkResult.LINKED and run.recorded and in_web_request():
         _kick_outbox(claimed.device_id)
     return run

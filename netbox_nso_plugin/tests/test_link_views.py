@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import datetime
+import time
 from unittest.mock import patch
 
 from django.contrib.messages import get_messages
@@ -400,12 +401,11 @@ class TestRetryRecordFailure(_CascadeFlushMixin, TransactionTestCase):
         self.assertEqual(row.adapter_link_error, "")
 
     def locked_retry(self, held):
-        """POST Retry while a second connection holds *held* past this connection's lock timeout."""
-        from ._outbox_case import HeldRowLock, short_lock_timeout
+        """POST Retry while a second connection holds *held* past the attempt budget; the session sets no lock timeout."""
+        from ._outbox_case import HeldRowLock
 
-        short_lock_timeout(self, "300ms")
         url = reverse("plugins:netbox_nso_plugin:nsodevicemanagement_link_retry", args=[self.row.pk])
-        with HeldRowLock(held):
+        with HeldRowLock(held), patch.object(link_runner, "LINK_ATTEMPT_BUDGET_SECONDS", 1):
             response = self.client.post(url)
         self.assertEqual(response.status_code, 302)
         return _messages(response)
@@ -435,6 +435,22 @@ class TestRetryRecordFailure(_CascadeFlushMixin, TransactionTestCase):
         self.assertEqual(row.link_requested, requested + 1)
         self.assertTrue(row.link_owed)
         self.assertEqual(self.adapter.link_requests(), [])
+
+    def test_a_held_waiting_row_does_not_hide_a_recorded_link(self):
+        """A rekey frees the old identity; a held row that waits for it keeps its backoff, and Retry reports the link."""
+        from ._outbox_case import HeldRowLock
+
+        link_runner.run_link(self.row.pk, deadline=time.monotonic() + 30)
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(nso_device_name="viewsrec-node-b")
+        waiting = manage(make_device("viewsrec", 2), instance=self.row.nso_instance, name="viewsrec-node")
+        self.assertEqual(link_runner.run_link(waiting.pk, deadline=time.monotonic() + 30).result.name, "REFUSED")
+        url = reverse("plugins:netbox_nso_plugin:nsodevicemanagement_link_retry", args=[self.row.pk])
+        with HeldRowLock(waiting), patch.object(link_runner, "LINK_ATTEMPT_BUDGET_SECONDS", 1):
+            response = self.client.post(url)
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(_messages(response), ["Device linked to the adapter."])
+        self.assertTrue(NSODeviceManagement.objects.get(pk=self.row.pk).link_ready)
+        self.assertIsNotNone(NSODeviceManagement.objects.get(pk=waiting.pk).link_retry_at)
 
 
 class TestLinkDisplay(_ViewCase):
