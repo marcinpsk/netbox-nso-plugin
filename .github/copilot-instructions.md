@@ -153,7 +153,7 @@ Why this is the only path you should take:
 - It activates the NetBox venv, where `pytest`, `pytest-django`, `pytest-cov`, `pytest-xdist`, `ruff`, Django, and all plugin runtime deps are already present (`.devcontainer/scripts/setup.sh` does this on container build).
 - It runs pytest from the plugin checkout so `pyproject.toml` and both conftest files are loaded. The session guard blocks every unmocked adapter request; Django's runner does not load that guard and can otherwise call the live adapter during tests.
 - It reuses the isolated PostgreSQL databases and gives every xdist worker its own suffixed database. The default is `-n auto`, capped at `MAX_PARALLEL_WORKERS`; set `NETBOX_TEST_WORKERS=1` for a serial run.
-- It loads `redis_isolated_settings`: each process has private job, queue and registry keys in Redis, so no worker of the server runs a test job, and the cache stays in process memory. Pytest stops before the first test if this isolation is not in effect. A child process that runs NetBox code must use the same settings module.
+- It loads `redis_isolated_settings`: each process has private job, queue, registry and worker list keys in Redis, so no worker of the server runs a test job, and the cache stays in process memory. Pytest stops before the first test if this isolation is not in effect. A child process that runs NetBox code must use the same settings module. Do not export `NETBOX_NSO_TEST_RUN`: two runs with the same value share their keys, and no run then deletes stale keys.
 - A raw `pytest` also runs in parallel: the `addopts` carry `-n auto`, capped at `MAX_PARALLEL_WORKERS` (16) by the `pytest_xdist_auto_num_workers` hook in the repo-root `conftest.py`, because every worker takes a private test database.
 
 Common variants:

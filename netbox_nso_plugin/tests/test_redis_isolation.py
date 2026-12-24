@@ -12,16 +12,18 @@ from uuid import uuid4
 import django_rq
 import netbox.settings as server_settings
 import pytest
-import redis
 from django.conf import settings
-from django.core.cache import cache
+from django.core.cache import CacheHandler, cache
 from django.test import SimpleTestCase, TestCase, override_settings
 from django_rq.connection_utils import get_redis_connection
 from netbox.search.jobs import SearchCacheJob
+from redis.client import Pipeline
+from rq import SimpleWorker, Worker, worker_registration
 from rq.job import Job as RQJob
 from rq.queue import Queue
 
 from netbox_nso_plugin.read_gate import lease_key
+from redis_isolated_settings import delete_stale_keys
 
 DAY = 24 * 60 * 60
 
@@ -40,15 +42,29 @@ class TestServerRedisIsolation(TestCase):
         self.assertFalse(server.exists(f"rq:job:{job_id}"))
 
     def test_a_cache_key_does_not_reach_the_cache_of_the_server(self):
-        server_cache = server_settings.CACHES["default"]
-        server = redis.Redis.from_url(server_cache["LOCATION"], password=server_cache["OPTIONS"]["PASSWORD"])
+        server_cache = CacheHandler(server_settings.CACHES)["default"]
+        self.addCleanup(server_cache.close)
         key = f"nso-isolation-{uuid4().hex}"
 
         cache.set(key, "value", 60)
         self.addCleanup(cache.delete, key)
 
         self.assertEqual(cache.get(key), "value")
-        self.assertFalse(server.exists(cache.make_key(key)))
+        self.assertFalse(server_cache.has_key(key))
+
+    def test_a_test_worker_does_not_reach_the_worker_lists_of_the_server(self):
+        server = get_redis_connection(server_settings.RQ_QUEUES["default"])
+        queue = django_rq.get_queue("default")
+        worker = SimpleWorker([queue], connection=queue.connection)
+        self.addCleanup(queue.connection.delete, worker.key)
+        self.addCleanup(worker.register_death)
+
+        worker.register_birth()
+
+        self.assertIn(worker.name, [found.name for found in Worker.all(queue=queue)])
+        self.assertIn(worker.name, [found.name for found in Worker.all(queue.connection)])
+        for server_list in ("rq:workers", "rq:workers:default"):
+            self.assertFalse(server.sismember(server_list, worker.key), server_list)
 
 
 class TestRunGuard(SimpleTestCase):
@@ -81,6 +97,8 @@ def _keys():
         "job": queue.job_class.key_for("any"),
         "queue": queue.key,
         "queues": queue.redis_queues_keys,
+        "workers": worker_registration.REDIS_WORKER_KEYS,
+        "queue workers": worker_registration.WORKERS_BY_QUEUE_KEY % queue.name,
         "lease": lease_key(1),
         **{name: getattr(queue, f"{name}_job_registry").key for name in registries},
     }
@@ -133,3 +151,24 @@ class TestProcessSeparation(SimpleTestCase):
         self._child_keys(NETBOX_NSO_TEST_RUN=None)
 
         self.assertEqual([connection.exists(*stale), connection.exists(fresh), connection.exists(foreign)], [0, 1, 1])
+
+    def test_the_cleanup_keeps_a_value_that_another_process_writes_after_the_idle_check(self):
+        connection = get_redis_connection(settings.RQ_QUEUES["default"])
+        writer = get_redis_connection(settings.RQ_QUEUES["default"])
+        key = f"nso-test-{uuid4().hex}:stale"
+        self.addCleanup(connection.delete, key)
+        connection.set(key, "old")
+        connection.restore(key, 0, connection.dump(key), replace=True, idletime=DAY + 600)
+        execute = Pipeline.execute
+
+        def execute_then_write(pipe, *args, **kwargs):
+            result = execute(pipe, *args, **kwargs)
+            writer.set(key, "new")
+            return result
+
+        # Scan only this key: a stale key of the test above is still in use on another worker.
+        own_key = patch.object(connection, "scan_iter", return_value=[key.encode()])
+        with own_key, patch.object(Pipeline, "execute", execute_then_write):
+            delete_stale_keys(connection)
+
+        self.assertEqual(connection.get(key), b"new")
