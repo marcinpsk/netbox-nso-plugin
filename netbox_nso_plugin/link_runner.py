@@ -282,11 +282,14 @@ def invalidate_source_admissions(management) -> int:
     )
 
 
-def _write(management, **values) -> None:
-    """Write lifecycle fields of one management row through the mirror permit, under its row lock."""
+def _write(management, *, expected=None, **values) -> None:
+    """Write lifecycle fields of one management row through the mirror permit, under its row lock.
+
+    With *expected*, write only when the locked row still has those field values.
+    """
     from .intent_state import update_mirror_fields
 
-    update_mirror_fields(management, **values)
+    update_mirror_fields(management, expected=expected, **values)
 
 
 def request_link(management_pk: int) -> int | None:
@@ -659,8 +662,14 @@ def _free_identity(identity: tuple, *, exclude_pk: int | None = None) -> None:
     if exclude_pk is not None:
         rows = rows.exclude(pk=exclude_pk)
     for row in rows.order_by("pk"):
+        # A refusal recorded after the read re-arms the backoff for its own reason: keep it.
+        unchanged = {
+            "nso_instance_id": row.nso_instance_id,
+            "nso_device_name": row.nso_device_name,
+            "link_retry_at": row.link_retry_at,
+        }
         with skipped_on_lock_timeout(f"Freed identity kept the backoff of management row {row.pk}"):
-            _write(row, link_retry_at=None)
+            _write(row, expected=unchanged, link_retry_at=None)
 
 
 def _kick_outbox(device_id: int) -> None:

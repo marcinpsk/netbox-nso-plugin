@@ -2568,8 +2568,11 @@ def locked_mirror_refresh(instance, update_fields):
         yield locked
 
 
-def update_mirror_fields(instance, **values):
-    """Lock and save lifecycle fields, guarding registered renderer inputs."""
+def update_mirror_fields(instance, *, expected=None, **values):
+    """Lock and save lifecycle fields, guarding registered renderer inputs.
+
+    With *expected*, save only when the locked row still has those field values; else return None.
+    """
     from .signals import suppress_intent_push
 
     fields = frozenset(values)
@@ -2581,6 +2584,8 @@ def update_mirror_fields(instance, **values):
             refresh = contextlib.nullcontext(locked)
         with refresh as locked:
             if locked is None:
+                return None
+            if expected and any(getattr(locked, name) != value for name, value in expected.items()):
                 return None
             for field_name, value in values.items():
                 setattr(locked, field_name, value)

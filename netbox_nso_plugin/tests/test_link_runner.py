@@ -336,6 +336,27 @@ class TestRecord(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
         self.assertIsNone(_reload(waiting).link_retry_at, "the freed identity kept the waiting row's backoff")
         self.assertEqual(run_link(waiting.pk, deadline=deadline()).result, LinkResult.LINKED)
 
+    def test_a_refusal_recorded_after_the_waiter_read_keeps_its_backoff(self):
+        """The freed identity clears only the backoff it read; a newer refusal for another name stays."""
+        run_link(self.row.pk, deadline=deadline())
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(nso_device_name="rec-node-b")
+        waiting = manage(make_device("rec", 2), instance=self.instance, name="rec-node")
+        self.assertEqual(run_link(waiting.pk, deadline=deadline()).result, LinkResult.REFUSED)
+        rearmed = datetime.datetime(2030, 1, 1, tzinfo=datetime.UTC)
+        real_write = link_runner._write
+
+        def rename_and_refuse_first(management, **values):
+            if management.pk == waiting.pk:
+                # Between the read and the write: the row moves to another name, then a refusal re-arms its backoff.
+                NSODeviceManagement.objects.filter(pk=waiting.pk).update(nso_device_name="rec-node-c")
+                NSODeviceManagement.objects.filter(pk=waiting.pk).update(link_retry_at=rearmed)
+            return real_write(management, **values)
+
+        with patch.object(link_runner, "_write", side_effect=rename_and_refuse_first):
+            self.assertEqual(run_link(self.row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        row = _reload(waiting)
+        self.assertEqual((row.nso_device_name, row.link_retry_at), ("rec-node-c", rearmed))
+
     def test_a_binding_change_during_the_request_writes_no_mapping_and_no_banner(self):
         """Acceptance 1: a superseded result records nothing but the claim release."""
         gate, worker = self._held_attempt()
