@@ -787,8 +787,8 @@ class TestAddressDemand(_PassCase):
         self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_ready)
         self.assertIsNone(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"])
 
-    def test_a_management_address_that_another_device_peers_with_links(self):
-        """iBGP over loopbacks: another managed device renders this device's primary address as its BGP peer."""
+    def peered_rows(self):
+        """Return a row whose primary address another managed device renders as its iBGP peer, and that device's row."""
         from dcim.models import Device
         from django.contrib.contenttypes.models import ContentType
         from ipam.models import ASN, RIR
@@ -821,8 +821,30 @@ class TestAddressDemand(_PassCase):
             peer_address_str="192.0.2.80",
             status="accepted",
         )
+        return row, neighbor
+
+    def test_a_management_address_that_another_device_peers_with_links(self):
+        row, _neighbor = self.peered_rows()
         self.assertEqual(run_link(row.pk, deadline=deadline()).result, LinkResult.LINKED)
         self.assertEqual(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"], "192.0.2.80")
+
+    def test_the_fast_path_does_not_wait_past_its_budget_for_a_held_peer_row(self):
+        """The fast path runs in a web request, so its lock waits end at the attempt deadline; the pass links later."""
+        from ._outbox_case import HeldRowLock
+
+        row, neighbor = self.peered_rows()
+        started = time.monotonic()
+        with (
+            HeldRowLock(neighbor),
+            patch.object(link_runner, "LINK_ATTEMPT_BUDGET_SECONDS", 1),
+            self.assertLogs("netbox_nso_plugin.link_runner", level="ERROR"),
+        ):
+            link_runner._fast_path(row.pk)
+            elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 10)
+        self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_owed)
+        tick()
+        self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_ready)
 
     def test_the_control_audit_requests_a_link_on_divergence(self):
         """W6: the audit compare requests a link instead of writing control itself."""

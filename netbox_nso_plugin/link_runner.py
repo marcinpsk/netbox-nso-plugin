@@ -683,13 +683,17 @@ def schedule_fast_path(management_pk: int) -> None:
 
 def _fast_path(management_pk: int) -> None:
     """Run the link once, and once more when it is still owed. Never raise into the code that saved the row."""
+    from .jobs import lock_waits_until
     from .models import LINK_OWED, NSODeviceManagement
 
     try:
         for _attempt in range(2):
             if not NSODeviceManagement.objects.filter(LINK_OWED, pk=management_pk).exists():
                 return
-            run = run_link(management_pk, deadline=time.monotonic() + LINK_ATTEMPT_BUDGET_SECONDS)
+            deadline = time.monotonic() + LINK_ATTEMPT_BUDGET_SECONDS
+            # A web request: the lock waits end at the deadline too, also when the database sets no lock timeout.
+            with lock_waits_until(deadline):
+                run = run_link(management_pk, deadline=deadline)
             if run.result is not LinkResult.LINKED:
                 return
     except Exception:  # noqa: BLE001 (an on_commit callback must not raise; the periodic pass runs the work)
