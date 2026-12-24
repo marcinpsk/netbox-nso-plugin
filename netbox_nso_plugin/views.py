@@ -3852,6 +3852,16 @@ def _link_retry_message(run) -> tuple[str, str]:
     }[run.result]
 
 
+#: The Retry message when a lock wait timed out, by whether the link request was saved first.
+_LINK_RETRY_LOCKED_MESSAGES = {
+    False: "Another change holds the NSO management record of this device, so NetBox requested no link. Retry the link.",
+    True: (
+        "The link is requested, but another change holds a record it needs, so this attempt did not run. "
+        "The next link run tries again."
+    ),
+}
+
+
 class NSOAdapterLinkRetryView(AuthorizedView):
     """POST: request and run one adapter link attempt now, and report that attempt's own outcome."""
 
@@ -3861,11 +3871,22 @@ class NSOAdapterLinkRetryView(AuthorizedView):
         """Request the link, run one attempt in this request, then redirect to the NSO tab."""
         import time
 
+        from django.db import OperationalError
+
         from . import link_runner
+        from .jobs import lock_wait_timed_out
 
         mgmt = self.target.management
-        link_runner.request_link(mgmt.pk)
-        run = link_runner.run_link(mgmt.pk, deadline=time.monotonic() + link_runner.LINK_ATTEMPT_BUDGET_SECONDS)
+        requested = False
+        try:
+            link_runner.request_link(mgmt.pk)
+            requested = True
+            run = link_runner.run_link(mgmt.pk, deadline=time.monotonic() + link_runner.LINK_ATTEMPT_BUDGET_SECONDS)
+        except OperationalError as exc:
+            if not lock_wait_timed_out(exc):
+                raise
+            messages.warning(request, _LINK_RETRY_LOCKED_MESSAGES[requested])
+            return redirect(_device_nso_tab_url(mgmt.device.pk))
         level, text = _link_retry_message(run)
         getattr(messages, level)(request, text)
         return redirect(_device_nso_tab_url(mgmt.device.pk))

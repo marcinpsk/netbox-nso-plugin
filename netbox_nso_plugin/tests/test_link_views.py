@@ -399,6 +399,43 @@ class TestRetryRecordFailure(_CascadeFlushMixin, TransactionTestCase):
         self.assertTrue(row.link_owed)
         self.assertEqual(row.adapter_link_error, "")
 
+    def locked_retry(self, held):
+        """POST Retry while a second connection holds *held* past this connection's lock timeout."""
+        from ._outbox_case import HeldRowLock, short_lock_timeout
+
+        short_lock_timeout(self, "300ms")
+        url = reverse("plugins:netbox_nso_plugin:nsodevicemanagement_link_retry", args=[self.row.pk])
+        with HeldRowLock(held):
+            response = self.client.post(url)
+        self.assertEqual(response.status_code, 302)
+        return _messages(response)
+
+    def test_a_held_management_row_requests_no_link(self):
+        requested = NSODeviceManagement.objects.get(pk=self.row.pk).link_requested
+        self.assertEqual(
+            self.locked_retry(self.row),
+            [
+                "Another change holds the NSO management record of this device, so NetBox requested no link. "
+                "Retry the link."
+            ],
+        )
+        self.assertEqual(NSODeviceManagement.objects.get(pk=self.row.pk).link_requested, requested)
+        self.assertEqual(self.adapter.link_requests(), [])
+
+    def test_a_held_device_leaves_the_requested_link_to_the_next_run(self):
+        requested = NSODeviceManagement.objects.get(pk=self.row.pk).link_requested
+        self.assertEqual(
+            self.locked_retry(self.device),
+            [
+                "The link is requested, but another change holds a record it needs, so this attempt did not run. "
+                "The next link run tries again."
+            ],
+        )
+        row = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertEqual(row.link_requested, requested + 1)
+        self.assertTrue(row.link_owed)
+        self.assertEqual(self.adapter.link_requests(), [])
+
 
 class TestLinkDisplay(_ViewCase):
     """Acceptance 1: the tab and the device table show the pending link until it is recorded."""
