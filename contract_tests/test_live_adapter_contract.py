@@ -53,6 +53,8 @@ def test_generation_wire_keys_match_the_live_adapter_contract():
 
     # The preflight dry-runs the selection, so this test needs an NSO that answers it.
     with _live_client() as client, fake_nso(), _devices(client, 1) as (device_id,):
+        # The link admits a sync job, and the preflight refuses a device that has a queued or running job.
+        _wait_until_idle(client, device_id, "the sync job of its link")
         prepared = client.apply_lag_config(
             device_id,
             [{"name": "Port-channel1", "lag_id": 1, "members": []}],
@@ -78,13 +80,17 @@ def test_generation_wire_keys_match_the_live_adapter_contract():
         assert listed
         assert all(set(generation) == GENERATION_RESPONSE_FIELDS for generation in listed)
 
-        deadline = time.monotonic() + 60
-        while time.monotonic() < deadline:
-            if all(job["status"] not in {"queued", "running"} for job in client.list_jobs(device_id)):
-                break
-            time.sleep(0.5)
-        else:
-            raise AssertionError("the live adapter did not finish its Apply job within 60s")
+        _wait_until_idle(client, device_id, "its Apply job")
+
+
+def _wait_until_idle(client, device_id, what):
+    """Wait until the adapter device has no queued or running job."""
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if all(job["status"] not in {"queued", "running"} for job in client.list_jobs(device_id)):
+            return
+        time.sleep(0.5)
+    raise AssertionError(f"the live adapter did not finish {what} within 60s")
 
 
 @contextmanager
