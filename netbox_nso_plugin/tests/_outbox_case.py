@@ -819,6 +819,7 @@ def deliver_now(key: str, device_id, adapter_device_id):
     )
 
     if key in delivery.direct_keys():
+        # push_now spends this budget on the switching preparation too, as the drain does.
         deadline_at = drain._send_clock() + drain.SEND_DEADLINE.total_seconds()
         response = drain.push_now(device_id, key, force=True, deadline_at=deadline_at)
         if response is None:
