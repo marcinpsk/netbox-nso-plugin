@@ -2046,7 +2046,9 @@ def pending_scopes(device_id) -> list[str]:
 
     entries = NSOIntentOutboxEntry.objects.filter(device_id=device_id, consumed_by_push_seq__isnull=True)
     claimed = NSOIntentOutboxState.objects.filter(device_id=device_id, push_seq__isnull=False)
-    return sorted(set(entries.values_list("scope", flat=True)) | set(claimed.values_list("scope", flat=True)))
+    # One statement, so that a claim abandoned during the read is seen as a claim or as its entries.
+    scopes = entries.order_by().values_list("scope", flat=True)
+    return sorted(scopes.union(claimed.order_by().values_list("scope", flat=True)).order_by())
 
 
 def drain_candidates(limit=None, *, lock_skipped=None) -> list[tuple[int, str]]:
