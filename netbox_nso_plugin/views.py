@@ -218,7 +218,7 @@ class NSOObjectJournalView(AuthorizedGenericView, ObjectJournalView):
 def _serving_adapter_device(mgmt, adapter_device):
     """Return *adapter_device* when it serves the row's link (a page render).
 
-    Otherwise request a link for a served row, reload the row so that the page shows the
+    Otherwise request a link for a served row, which reloads the row so that the page shows the
     pending link, and return None.
     """
     from . import link_runner
@@ -228,12 +228,7 @@ def _serving_adapter_device(mgmt, adapter_device):
     current = link_runner.current_adapter_device(mgmt, owned)
     if current is None and not (mgmt.link_owed or mgmt.onboard_status or mgmt.link_claim_token):
         with skipped_on_lock_timeout(f"NSO tab skipped the link request of management row {mgmt.pk}"):
-            link_runner.request_divergent_link(mgmt)
-        try:
-            # The whole row for the page: markers and identity that a concurrent read or link wrote.
-            mgmt.refresh_for_its_device()
-        except NSODeviceManagement.DoesNotExist:
-            logger.info("NSO tab: management row %s was deleted or moved to another device during the render", mgmt.pk)
+            link_runner.request_divergent_link(mgmt, device_page=True)
     return current
 
 

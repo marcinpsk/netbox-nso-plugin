@@ -500,6 +500,19 @@ class TestDivergence(_PassCase):
 
     def test_a_table_lock_queued_behind_the_request_does_not_hold_its_reload(self):
         """An ACCESS EXCLUSIVE lock that queues behind the request's transaction cannot hold the row reload."""
+        self._assert_a_queued_table_lock_does_not_hold(
+            lambda mgmt: self.assertTrue(link_runner.request_divergent_link(mgmt))
+        )
+
+    def test_a_table_lock_queued_behind_the_request_does_not_hold_the_render(self):
+        """The page render reloads its row only inside the request's transaction, so a queued table lock cannot hold it."""
+        from netbox_nso_plugin.views import _serving_adapter_device
+
+        self._assert_a_queued_table_lock_does_not_hold(
+            lambda mgmt: self.assertIsNone(_serving_adapter_device(mgmt, None))
+        )
+
+    def _assert_a_queued_table_lock_does_not_hold(self, call):
         queued = threading.Event()
         release = threading.Event()
         table = NSODeviceManagement._meta.db_table
@@ -532,7 +545,7 @@ class TestDivergence(_PassCase):
         mgmt = self._served_read()
         started = time.monotonic()
         with connection.execute_wrapper(queue_after_the_update):
-            self.assertTrue(link_runner.request_divergent_link(mgmt))
+            call(mgmt)
         self.assertTrue(queued.is_set(), "the table lock never queued behind the request")
         self.assertLess(time.monotonic() - started, 8)
         self.assertTrue(mgmt.link_owed)

@@ -555,14 +555,16 @@ class TestLinkDisplay(_ViewCase):
         """Return a callable that moves the row to another device, as an operator edit during the render does."""
         other = make_device("views-moved", 3)
         return lambda: NSODeviceManagement.objects.filter(pk=self.row.pk).update(
-            device_id=other.pk, nso_device_name="moved-node"
+            device_id=other.pk, nso_device_name="moved-node", adapter_link_error="moved-error"
         )
 
     def assert_tab_shows_its_own_device(self, response):
         self.assertEqual(response.status_code, 200)
         mgmt = response.context["mgmt"]
         self.assertEqual((mgmt.device_id, mgmt.nso_device_name), (self.device.pk, "views-node"))
+        self.assertNotEqual(mgmt.adapter_link_error, "moved-error")
         self.assertNotContains(response, "moved-node")
+        self.assertNotContains(response, "moved-error")
 
     def test_a_row_moved_during_a_divergent_read_does_not_reach_the_tab(self):
         """The reload after the link request loads the row only while it belongs to the authorized device."""
