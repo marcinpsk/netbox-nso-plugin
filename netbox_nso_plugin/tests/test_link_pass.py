@@ -1027,12 +1027,14 @@ class TestAddressDemand(_PassCase):
                 self.assertTrue(held.wait(30), "the address save never started")
 
         self.adapter.before_apply = save_during_the_request
-        self.assertEqual(run_link(row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        requested = NSODeviceManagement.objects.get(pk=row.pk).link_requested
+        self.assertEqual(run_link(row.pk, deadline=deadline()), link_runner.LinkRun(LinkResult.LINKED, True))
         saver.join(30)
         if "error" in outcome:
             raise outcome["error"]
         self.assertEqual(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"], "192.0.2.120")
-        self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_owed)
+        current = NSODeviceManagement.objects.get(pk=row.pk)
+        self.assertEqual((current.link_served, current.link_requested), (requested, requested + 1))
 
     def test_a_link_recorded_during_an_uncommitted_new_oob_address_reads_it(self):
         """An out-of-band address created in the save's own transaction is read after the save commits."""
@@ -1066,12 +1068,14 @@ class TestAddressDemand(_PassCase):
                 self.assertTrue(held.wait(30), "the address save never started")
 
         self.adapter.before_apply = save_during_the_request
-        self.assertEqual(run_link(row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        requested = NSODeviceManagement.objects.get(pk=row.pk).link_requested
+        self.assertEqual(run_link(row.pk, deadline=deadline()), link_runner.LinkRun(LinkResult.LINKED, True))
         saver.join(30)
         if "error" in outcome:
             raise outcome["error"]
         self.assertIsNone(self.adapter.link_requests()[-1]["body"]["control"]["oob_ip"])
-        self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_owed)
+        current = NSODeviceManagement.objects.get(pk=row.pk)
+        self.assertEqual((current.link_served, current.link_requested), (requested, requested + 1))
 
     def test_an_address_deleted_after_the_footprint_read_does_not_stop_the_tick(self):
         """The claim reads the footprint again when an address it read is deleted before its lock."""
