@@ -89,6 +89,28 @@ class TestDemandTrigger(TestCase):
         fence = source.split("NEW.source_rekey_pending := TRUE", 1)[0]
         self.assertEqual(set(re.findall(r"NEW\.([a-z_]+)", fence)), set(SOURCE_INPUT_FIELDS))
 
+    def test_a_saved_row_reports_the_demand_that_its_save_raised(self):
+        """The saved instance holds the columns that the trigger wrote, so ``link_ready`` agrees with the row."""
+        from netbox_nso_plugin.management_lifecycle import DEMAND_TRIGGER_FIELDS
+
+        fence_and_demand = _trigger_source("nso_link_demand_guard").split("IF NEW.link_requested <", 1)[0]
+        self.assertEqual(set(re.findall(r"NEW\.([a-z_]+) :=", fence_and_demand)), set(DEMAND_TRIGGER_FIELDS))
+        for update_fields in (["nso_device_name"], None):
+            with self.subTest(update_fields=update_fields):
+                rows = NSODeviceManagement.objects.filter(pk=self.row.pk)
+                rows.update(source_rekey_pending=False, link_retry_at="2030-01-01T00:00:00Z")
+                row = rows.get()
+                row.nso_device_name = f"renamed-{update_fields is None}"
+                row.save(update_fields=update_fields)
+                stored = NSODeviceManagement.objects.get(pk=self.row.pk)
+                self.assertEqual(
+                    [getattr(row, field) for field in DEMAND_TRIGGER_FIELDS],
+                    [getattr(stored, field) for field in DEMAND_TRIGGER_FIELDS],
+                )
+                self.assertTrue(row.source_rekey_pending)
+                self.assertIsNone(row.link_retry_at)
+                self.assertFalse(row.link_ready)
+
     def test_managed_attributes_reads_only_link_inputs(self):
         self.assertLessEqual({"manage_description", "manage_enabled"}, set(LINK_INPUT_FIELDS))
 
