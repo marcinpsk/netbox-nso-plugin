@@ -358,6 +358,17 @@ class TestDivergence(_PassCase):
             (dashboard[0].nso_instance_id, dashboard[0].nso_device_name, dashboard[0].link_requested), listed
         )
 
+    def test_a_dashboard_reload_keeps_the_listed_device_relation(self):
+        """The reload fixes the source columns, so a dashboard row keeps its select_related device."""
+        dashboard = list(NSODeviceManagement.objects.filter(pk=self.row.pk).select_related("device", "nso_instance"))
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(adapter_link_error="newer-error")
+        dashboard[0].refresh_if_same_source()
+        with self.assertNumQueries(0):
+            self.assertEqual(
+                (dashboard[0].device.pk, dashboard[0].nso_instance.pk), (self.row.device_id, self.row.nso_instance_id)
+            )
+        self.assertEqual(dashboard[0].adapter_link_error, "newer-error")
+
     def hold_lock(self, statement_or_rows, seconds=15):
         """Hold a lock in another connection until cleanup; *statement_or_rows* is SQL or a queryset."""
         locked, release = threading.Event(), threading.Event()

@@ -858,7 +858,9 @@ class NSODeviceManagement(NetBoxModel):
         from .link_runner import SOURCE_INPUT_FIELDS
 
         same = {field: getattr(self, field) for field in SOURCE_INPUT_FIELDS}
-        self.refresh_from_db(from_queryset=type(self).objects.filter(**same))
+        # The filter fixes the source columns, so their cached relations (a select_related device) stay valid.
+        fields = [f.attname for f in self._meta.concrete_fields if not f.primary_key and f.attname not in same]
+        self.refresh_from_db(fields=fields, from_queryset=type(self).objects.filter(**same))
 
     @property
     def link_owed(self) -> bool:
