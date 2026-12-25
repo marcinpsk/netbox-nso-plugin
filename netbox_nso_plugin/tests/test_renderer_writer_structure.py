@@ -57,6 +57,8 @@ _REVIEWED_MUTATION_SITES = frozenset(
         ("link_runner.py", "request_link", "NSODeviceManagement.objects.filter().update"),
         # The conditional demand bump of a divergence check: the same counter-only write.
         ("link_runner.py", "request_divergent_link", "NSODeviceManagement.objects.filter().update"),
+        # The conditional demand bump after a link_not_ready refusal: the same counter-only write.
+        ("link_runner.py", "request_link_formed_under", "NSODeviceManagement.objects.filter().update"),
         ("drain.py", "clear_acknowledged_lineage", "NSOStaticRouteState.objects.exclude().update"),
         ("onboarding.py", "_submit_claimed_provision", "NSOPlatformNedMapping.objects.get_or_create"),
     }
