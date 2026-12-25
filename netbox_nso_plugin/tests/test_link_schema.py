@@ -165,6 +165,19 @@ class TestDemandTrigger(TestCase):
             (stored.nso_device_name, stored.adapter_device_id, stored.link_owed, stored.link_ready),
         )
 
+    def test_an_instance_built_with_an_existing_key_reports_the_demand_of_its_named_save(self):
+        """A named save of an instance built from a stored row's values is an UPDATE, so it reloads too."""
+        stored = NSODeviceManagement.objects.get(pk=self.row.pk)
+        built = NSODeviceManagement(**{f.attname: getattr(stored, f.attname) for f in stored._meta.concrete_fields})
+        self.assertTrue(built._state.adding)
+        built.auto_apply = not built.auto_apply
+
+        built.save(update_fields=["auto_apply"])
+
+        stored = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertTrue(stored.link_owed)
+        self.assertEqual((built.link_requested, built.link_owed), (stored.link_requested, stored.link_owed))
+
     def test_managed_attributes_reads_only_link_inputs(self):
         self.assertLessEqual({"manage_description", "manage_enabled"}, set(LINK_INPUT_FIELDS))
 
