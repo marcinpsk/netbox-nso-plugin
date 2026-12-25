@@ -634,12 +634,9 @@ def _record(claimed: ClaimedLink, answer: _Answer) -> tuple[LinkRun, tuple | Non
 
         from .onboarding import device_mgmt_addresses
 
-        # Under the device row lock, after the management row: an address save in flight is read after its commit.
-        device = (
-            Device.objects.select_for_update(of=("self",))
-            .select_related("primary_ip4", "primary_ip6", "oob_ip")
-            .get(pk=row.device_id)
-        )
+        # Lock the device row after the management row; the next statement then reads an address save in flight.
+        list(Device.objects.select_for_update(of=("self",)).filter(pk=row.device_id).values_list("pk", flat=True))
+        device = Device.objects.select_related("primary_ip4", "primary_ip6", "oob_ip").get(pk=row.device_id)
         if list(device_mgmt_addresses(device)) != [target["primary_ip"], target["oob_ip"]]:
             values["link_requested"] = F("link_requested") + 1
         bound = row.link_bound or {}
