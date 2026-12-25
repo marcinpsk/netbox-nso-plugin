@@ -1795,18 +1795,16 @@ def _reform_after_link_change(claim: Claim, exc):
 
     The adapter runs replay detection before its control check, so the refused request had no
     effect. The contribution is kept: the re-form folds it again under the row's recorded link
-    control state. When that record differs from the adapter's value too, the row links again.
+    control state. While that record is still the one the delivery was formed under, the row
+    links again; a link that recorded a newer control state since then leaves it to the re-form.
     """
     from . import link_runner
-    from .models import NSODeviceManagement
 
     logger.info("push_seq %s for %s/%s met link_not_ready; re-forming it", claim.push_seq, claim.device_id, claim.scope)
     abandon(claim)
     detail = exc.detail if isinstance(exc.detail, dict) else {}
-    adapter_value = detail.get("control_link_seq")
-    management = NSODeviceManagement.objects.filter(device_id=claim.device_id).values("pk", "link_control_seq").first()
-    if management is not None and adapter_value != management["link_control_seq"]:
-        link_runner.request_link(management["pk"])
+    if detail.get("control_link_seq") != claim.link_control_seq:
+        link_runner.request_link_formed_under(claim.device_id, claim.adapter_device_id, claim.link_control_seq)
     return _ABANDONED_SEND
 
 

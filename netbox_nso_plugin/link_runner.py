@@ -291,6 +291,18 @@ def request_link(management_pk: int) -> int | None:
         return NSODeviceManagement.objects.filter(pk=management_pk).values_list("link_requested", flat=True).get()
 
 
+def request_link_formed_under(device_id: int, adapter_device_id: int, control_seq: int) -> bool:
+    """Request a link for a device's row while it holds the binding and control state a refused delivery had."""
+    from .models import NSODeviceManagement
+
+    # One conditional UPDATE: a link that records another binding or control state first makes it match nothing.
+    return bool(
+        NSODeviceManagement.objects.filter(
+            device_id=device_id, adapter_device_id=adapter_device_id, link_control_seq=control_seq
+        ).update(link_requested=F("link_requested") + 1, link_retry_at=None)
+    )
+
+
 def request_divergent_link(management, *, deadline: float | None = None) -> bool:
     """Request a link for a served row whose adapter device diverged, only while the row is as *management* read it.
 

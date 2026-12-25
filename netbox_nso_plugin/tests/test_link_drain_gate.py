@@ -319,3 +319,30 @@ class TestControlSequence(_GateCase):
         self.adapter.devices[row.adapter_device_id]["control_link_seq"] = row.link_control_seq + 1000
         self.drain()
         self.assertTrue(NSODeviceManagement.objects.get(pk=self.row.pk).link_owed)
+
+    def test_a_refusal_older_than_a_link_served_since_keeps_the_row_ready(self):
+        """A newer link records its control state before the drain reads the refusal: the re-form uses it, no link."""
+        row = self.link()
+        own_vlan(self.row, 24, "stale-refusal")
+        device = self.adapter.devices[row.adapter_device_id]
+        device["control_link_seq"] = row.link_control_seq + 1000
+        newer = row.link_control_seq + 2000
+        dispatch = self.adapter._dispatch
+
+        def newer_link_served_after_the_refusal(method, path, body, headers, record):
+            response = dispatch(method, path, body, headers, record)
+            if response.status_code == 409 and device["control_link_seq"] != newer:
+                # Another run_link serves the row with a newer control state.
+                device["control_link_seq"] = newer
+                NSODeviceManagement.objects.filter(pk=row.pk).update(link_control_seq=newer)
+            return response
+
+        with patch.object(self.adapter, "_dispatch", side_effect=newer_link_served_after_the_refusal):
+            outcome = self.drain()
+
+        self.assertEqual(outcome, drain.SUCCEEDED)
+        self.assertFalse(NSODeviceManagement.objects.get(pk=row.pk).link_owed)
+        self.assertEqual(
+            [int(put["headers"]["X-Link-Control-Seq"]) for put in _vlan_puts(self.adapter)],
+            [row.link_control_seq, newer],
+        )
