@@ -4152,7 +4152,7 @@ def divergence_link_request_in_a_scan(rows, devices_by_owner):
     for row in rows:
         if current_adapter_device(row, devices_by_owner) is not None:
             continue
-        # ruleid: nso-divergence-link-request-unconditional
+        # ruleid: nso-divergence-link-request-unconditional, nso-link-attempt-unbounded-lock-wait
         request_link(row.pk)
 
 
@@ -4185,6 +4185,13 @@ def operator_link_attempt(link_runner, management_pk, deadline):
     link_runner.request_link(management_pk)
     # ruleid: nso-link-attempt-unbounded-lock-wait
     link_runner.run_link(management_pk, deadline=deadline)
+    # ruleid: nso-link-attempt-unbounded-lock-wait
+    request_link(management_pk)
+    # ruleid: nso-link-attempt-unbounded-lock-wait
+    run_link(management_pk, deadline=deadline)
+    with jobs.lock_waits_until(deadline):
+        # ok: nso-link-attempt-unbounded-lock-wait
+        run_link(management_pk, deadline=deadline)
     try:
         with lock_waits_until(deadline):
             # ok: nso-link-attempt-unbounded-lock-wait

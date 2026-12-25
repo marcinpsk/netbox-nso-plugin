@@ -1516,10 +1516,15 @@ rules:
     message: An operator link attempt runs inside lock_waits_until(deadline), as Retry does, so that a held row lock cannot hold it past its attempt budget.
     patterns:
       - pattern-either:
-          - pattern: link_runner.request_link(...)
-          - pattern: link_runner.run_link(...)
+          - pattern: $RUNNER.request_link(...)
+          - pattern: $RUNNER.run_link(...)
+          - pattern: request_link(...)
+          - pattern: run_link(...)
       - pattern-not-inside: |
           with lock_waits_until(...):
+              ...
+      - pattern-not-inside: |
+          with $JOBS.lock_waits_until(...):
               ...
     paths:
       include: ["netbox_nso_plugin/views.py", "netbox_nso_plugin/management/commands/*.py"]
