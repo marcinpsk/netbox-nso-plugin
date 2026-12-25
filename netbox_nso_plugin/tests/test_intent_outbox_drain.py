@@ -584,6 +584,20 @@ class TestTheTickDrainsTheTail(_DrainCase):
         assert (queued.pk, "static_route") in candidates
         assert [key for key in candidates if key[0] == idle.pk] == []
 
+    def test_the_post_link_kick_sees_the_full_work_pending_predicate(self):
+        from netbox_nso_plugin import drain
+        from netbox_nso_plugin.models import NSOIntentOutboxState
+
+        queued, queued_mgmt = self.managed("kick", 7632, index=1, vid=932)
+        self.clear_entries()
+        NSOIntentOutboxState.objects.create(
+            device=queued_mgmt.device,
+            scope="static_route",
+            queued_deletions=[{"route_id": 4243, "triples": [], "unverified": True}],
+        )
+
+        assert drain.pending_scopes(queued.pk) == ["static_route"]
+
     def test_candidate_queries_apply_the_requested_limit_in_the_database(self):
         from netbox_nso_plugin import drain
 

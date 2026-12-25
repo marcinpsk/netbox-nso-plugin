@@ -2041,11 +2041,15 @@ def _pending(device_id, scope) -> bool:
 
 
 def pending_scopes(device_id) -> list[str]:
-    """Return the delivery scopes of one device that hold unconsumed work or a claim."""
+    """Return the delivery scopes of one device that hold unconsumed work, a claim, or queued deletion authority."""
+    from django.db.models import Q
+
     from .models import NSOIntentOutboxEntry, NSOIntentOutboxState
 
     entries = NSOIntentOutboxEntry.objects.filter(device_id=device_id, consumed_by_push_seq__isnull=True)
-    claimed = NSOIntentOutboxState.objects.filter(device_id=device_id, push_seq__isnull=False)
+    claimed = NSOIntentOutboxState.objects.filter(device_id=device_id).filter(
+        Q(push_seq__isnull=False) | ~Q(queued_deletions=[])
+    )
     # One statement, so that a claim abandoned during the read is seen as a claim or as its entries.
     scopes = entries.order_by().values_list("scope", flat=True)
     return sorted(scopes.union(claimed.order_by().values_list("scope", flat=True)).order_by())
