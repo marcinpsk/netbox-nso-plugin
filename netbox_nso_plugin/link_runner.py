@@ -59,25 +59,6 @@ MAX_ORPHAN_WRITES_PER_PASS = 10
 DIVERGENT_REQUEST_LOCK_SECONDS = 2
 #: The part of the pass's remaining time the divergence scan may use; the rest is for retirements and owed links.
 DIVERGENCE_SCAN_SHARE = 0.5
-#: The row fields an automatic link request reloads: every field a claim or a record writes.
-LINK_RELOAD_FIELDS = (
-    "onboard_status",
-    "link_requested",
-    "link_served",
-    "link_claim_token",
-    "link_claimed_at",
-    "link_target",
-    "link_retry_at",
-    "link_bound",
-    "link_control_seq",
-    "adapter_link_error",
-    "adapter_link_attempted_at",
-    "adapter_device_id",
-    "adapter_source_epoch",
-    "source_epoch_aware",
-    "source_rekey_pending",
-    "reset_pending_source_epoch",
-)
 _ADDRESS_ATTEMPTS = 3
 _NEVER = datetime.datetime.min.replace(tzinfo=datetime.UTC)
 _REFUSAL_REASONS = frozenset({"identity_claimed", "identity_leftover"})
@@ -310,15 +291,14 @@ def request_link(management_pk: int) -> int | None:
         return NSODeviceManagement.objects.filter(pk=management_pk).values_list("link_requested", flat=True).get()
 
 
-def request_divergent_link(management, *, deadline: float | None = None, device_page: bool = False) -> bool:
+def request_divergent_link(management, *, deadline: float | None = None) -> bool:
     """Request a link for a served row whose adapter device diverged, only while the row is as *management* read it.
 
     The automatic request of a page render or the periodic pass. A row that changed after that read
     (newer demand, a claim, a refusal and its backoff) keeps its state. A lock wait that passes
     :data:`DIVERGENT_REQUEST_LOCK_SECONDS`, or the monotonic *deadline*, raises the lock-wait error,
-    and the caller skips the row. Afterwards *management* holds the row's current link state and
-    adapter device. For a *device_page*, it holds the whole current row instead, and only while the
-    row belongs to the device that the page shows.
+    and the caller skips the row. Afterwards *management* holds the whole current row, unless the
+    row was deleted or moved to another device.
     """
     from .jobs import lock_waits_until
     from .models import NSODeviceManagement
@@ -347,10 +327,7 @@ def request_divergent_link(management, *, deadline: float | None = None, device_
             NSODeviceManagement.objects.filter(pk=management.pk).update(link_requested=F("link_requested") + 1)
         # In the transaction: a table lock queued behind it cannot hold the reload after the commit.
         try:
-            if device_page:
-                management.refresh_for_its_device()
-            else:
-                management.refresh_from_db(fields=LINK_RELOAD_FIELDS)
+            management.refresh_for_its_device()
         except NSODeviceManagement.DoesNotExist:
             logger.info("Management row %s was deleted or moved during its link check", management.pk)
     return observed is not None

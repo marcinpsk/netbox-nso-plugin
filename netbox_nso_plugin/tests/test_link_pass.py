@@ -331,16 +331,18 @@ class TestDivergence(_PassCase):
             self.assertIsNone(_serving_adapter_device(mgmt, None))
         self.assertLess(time.monotonic() - started, 5)
 
-    def test_a_dashboard_row_moved_during_the_render_keeps_the_device_it_was_listed_for(self):
-        """The reload after a rejected request takes the link state, not the moved row's device."""
+    def test_a_dashboard_row_moved_during_the_render_keeps_the_state_it_was_listed_with(self):
+        """The reload after a rejected request takes nothing from a row that moved to another device."""
         from netbox_nso_plugin.sync_cache import refresh_sync_caches
 
         dashboard = [self._served_read()]
-        listed_device = dashboard[0].device_id
-        NSODeviceManagement.objects.filter(pk=self.row.pk).update(device_id=make_device("div", 9).pk)
+        listed = (dashboard[0].device_id, dashboard[0].link_requested, dashboard[0].adapter_link_error)
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(
+            device_id=make_device("div", 9).pk, adapter_link_error="moved-error"
+        )
         refresh_sync_caches(dashboard, snapshot=(dashboard, {}, {}))
-        self.assertEqual(dashboard[0].device_id, listed_device)
-        self.assertTrue(dashboard[0].link_owed)
+        self.assertEqual((dashboard[0].device_id, dashboard[0].link_requested, dashboard[0].adapter_link_error), listed)
+        self.assertFalse(dashboard[0].link_owed)
 
     def hold_lock(self, statement_or_rows, seconds=15):
         """Hold a lock in another connection until cleanup; *statement_or_rows* is SQL or a queryset."""

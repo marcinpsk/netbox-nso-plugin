@@ -228,7 +228,7 @@ def _serving_adapter_device(mgmt, adapter_device):
     current = link_runner.current_adapter_device(mgmt, owned)
     if current is None and not (mgmt.link_owed or mgmt.onboard_status or mgmt.link_claim_token):
         with skipped_on_lock_timeout(f"NSO tab skipped the link request of management row {mgmt.pk}"):
-            link_runner.request_divergent_link(mgmt, device_page=True)
+            link_runner.request_divergent_link(mgmt)
     return current
 
 
