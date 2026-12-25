@@ -856,6 +856,7 @@ class TestAddressDemand(_PassCase):
             lock_device_intent_transaction(device.pk)
             list(NSODeviceManagement.objects.select_for_update(of=("self",)).filter(pk=row.pk))
             worker.start()
+            self.addCleanup(worker.join, 60)
             self.assertTrue(connected.wait(30), "the address save never connected")
             wait_until_postgres_blocks(backend["pid"], "the address save", timeout=30)
             list(Device.objects.select_for_update(of=("self",)).filter(pk=device.pk))
@@ -902,6 +903,7 @@ class TestAddressDemand(_PassCase):
             # A footprint that names both devices takes their device intent locks in id order.
             lock_device_intent_transaction(lower.pk)
             worker.start()
+            self.addCleanup(worker.join, 60)
             worker.join(30)
             self.assertFalse(worker.is_alive(), "the address saves waited for a device intent lock")
             lock_device_intent_transaction(higher.pk)
@@ -955,6 +957,7 @@ class TestAddressDemand(_PassCase):
         def onboard_during_the_save(sender, instance, **kwargs):
             if not worker.is_alive() and "pk" not in outcome:
                 worker.start()
+                self.addCleanup(worker.join, 60)
                 self.assertTrue(created.wait(30), "the onboarding never committed")
 
         pre_save.connect(onboard_during_the_save, sender=Device, dispatch_uid="test_onboard_during_the_save")
@@ -1043,6 +1046,7 @@ class TestAddressDemand(_PassCase):
         def save_during_the_request(method, path, body):
             if not saver.is_alive() and not held.is_set():
                 saver.start()
+                self.addCleanup(saver.join, 30)
                 self.assertTrue(held.wait(30), "the address save never started")
 
         self.adapter.before_apply = save_during_the_request
@@ -1086,6 +1090,7 @@ class TestAddressDemand(_PassCase):
         def save_during_the_request(method, path, body):
             if not saver.is_alive() and not held.is_set():
                 saver.start()
+                self.addCleanup(saver.join, 30)
                 self.assertTrue(held.wait(30), "the address save never started")
 
         self.adapter.before_apply = save_during_the_request
@@ -1100,7 +1105,7 @@ class TestAddressDemand(_PassCase):
         self.assertEqual((current.link_served, current.link_requested), (requested, requested + 1))
 
     def test_a_partial_save_without_an_address_field_raises_no_demand(self):
-        """A save that names only other fields writes no address, also when the instance holds a stale one."""
+        """A save that omits the changed address, or names only an unchanged one, raises no demand."""
         from ipam.models import IPAddress
 
         device = make_device("addr-part", address="192.0.2.140/32")
