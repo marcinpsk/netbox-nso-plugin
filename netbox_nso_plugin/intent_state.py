@@ -587,7 +587,7 @@ def audit_scope_footprint(device_id: int, scopes) -> MutationFootprint:
     requested = frozenset(str(scope) for scope in scopes)
     requested_keys = {(device_id, scope) for scope in requested}
     # The device's own overlays are the entry point: the repair writes only overlay rows,
-    # and every scan wider than the device fronts an Apply, a drain and a deliver.
+    # and every scan wider than the device fronts an Apply or a drain.
     base = reconcile_family_footprint(device_id, requested)
     footprints = [base]
     pks_by_label: dict[str, set[Any]] = {}

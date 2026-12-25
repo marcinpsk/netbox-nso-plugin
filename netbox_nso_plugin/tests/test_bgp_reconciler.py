@@ -628,8 +628,9 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
         from netbox_routing.models import BGPPeer, BGPPeerTemplate, BGPRouter
 
         from netbox_nso_plugin.bgp_reconciler import _reconcile_bgp_config
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOBGPPeerState
+
+        from ._outbox_case import deliver_now
 
         peer = self._peer_entry(remote_as="65535.65534", local_as="65535.65533", peer_group="GROUP")
         router = self._router_payload(
@@ -670,7 +671,7 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
             return {"device_id": adapter_device_id, "router_count": len(routers)}
 
         with patch("netbox_nso_plugin.adapter_client.put_bgp_intent", side_effect=capture_push):
-            deliver("bgp", self.device.pk, self.device.nso_management.adapter_device_id)
+            deliver_now("bgp", self.device.pk, self.device.nso_management.adapter_device_id)
 
         pushed_router = captured["routers"][0]
         self.assertEqual((pushed_router["asn"], pushed_router["router_id"]), ("4294967295", "198.18.0.1"))
@@ -951,8 +952,9 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
         from netbox_routing.models import BGPPeer
 
         from netbox_nso_plugin.bgp_reconciler import _reconcile_bgp_config
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOBGPPeerState, NSOOwnershipManifest
+
+        from ._outbox_case import deliver_now
 
         canonical = "2001:db8::2"
         expanded = "2001:0db8:0000:0000:0000:0000:0000:0002"
@@ -995,7 +997,7 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
             return {"device_id": adapter_device_id, "router_count": len(routers)}
 
         with patch("netbox_nso_plugin.adapter_client.put_bgp_intent", side_effect=capture_push):
-            deliver("bgp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("bgp", self.device.pk, mgmt.adapter_device_id)
 
         pushed_peers = captured["routers"][0]["scopes"][0]["peers"]
         self.assertEqual([peer["peer_address"] for peer in pushed_peers], [canonical])
@@ -1034,8 +1036,9 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
         mgmt = self._make_mgmt()
 
         from netbox_nso_plugin.bgp_reconciler import _reconcile_bgp_config
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOBGPPeerState
+
+        from ._outbox_case import deliver_now
 
         payload = self._payload(self._router_payload(peers=[self._peer_entry()]))
         identity = _reconcile_bgp_config(self.device, payload)[0]
@@ -1066,7 +1069,7 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
             return {"device_id": adapter_device_id, "router_count": len(routers)}
 
         with patch("netbox_nso_plugin.adapter_client.put_bgp_intent", side_effect=capture_push):
-            deliver("bgp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("bgp", self.device.pk, mgmt.adapter_device_id)
 
         pushed_peers = captured["routers"][0]["scopes"][0]["peers"]
         self.assertEqual(len(pushed_peers), 1)
@@ -1126,8 +1129,9 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
         mgmt = self._make_mgmt()
 
         from netbox_nso_plugin.bgp_reconciler import _reconcile_bgp_config
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOBGPPeerState
+
+        from ._outbox_case import deliver_now
 
         canonical = "2001:db8::2"
         expanded = "2001:0db8:0000:0000:0000:0000:0000:0002"
@@ -1160,7 +1164,7 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
             return {"device_id": adapter_device_id, "router_count": len(routers)}
 
         with patch("netbox_nso_plugin.adapter_client.put_bgp_intent", side_effect=capture_push):
-            deliver("bgp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("bgp", self.device.pk, mgmt.adapter_device_id)
 
         pushed_peers = captured["routers"][0]["scopes"][0]["peers"]
         self.assertEqual(len(pushed_peers), 1)
@@ -1218,7 +1222,8 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
         from ipam.models import IPAddress
 
         from netbox_nso_plugin.bgp_reconciler import _reconcile_bgp_config
-        from netbox_nso_plugin.delivery import deliver
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         IPAddress.objects.create(address="198.18.255.1/32")
@@ -1240,7 +1245,7 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
             return {"device_id": adapter_device_id, "router_count": len(routers)}
 
         with patch("netbox_nso_plugin.adapter_client.put_bgp_intent", side_effect=_capture):
-            deliver("bgp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("bgp", self.device.pk, mgmt.adapter_device_id)
 
         peers = captured["routers"][0]["scopes"][0]["peers"]
         self.assertEqual(peers[0]["source"], "198.18.255.1")
@@ -1257,7 +1262,8 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
         from unittest.mock import patch
 
         from netbox_nso_plugin.bgp_reconciler import _reconcile_bgp_config
-        from netbox_nso_plugin.delivery import deliver
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         result = _reconcile_bgp_config(
@@ -1293,7 +1299,7 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
             return {"device_id": adapter_device_id, "router_count": len(routers)}
 
         with patch("netbox_nso_plugin.adapter_client.put_bgp_intent", side_effect=_capture):
-            deliver("bgp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("bgp", self.device.pk, mgmt.adapter_device_id)
 
         peer = captured["routers"][0]["scopes"][0]["peers"][0]
         self.assertEqual(peer["local_as"], "65199")
@@ -1348,7 +1354,8 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
         from unittest.mock import patch
 
         from netbox_nso_plugin.bgp_reconciler import _reconcile_bgp_config
-        from netbox_nso_plugin.delivery import deliver
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         result = _reconcile_bgp_config(
@@ -1367,7 +1374,7 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
             return {"device_id": adapter_device_id, "router_count": len(routers)}
 
         with patch("netbox_nso_plugin.adapter_client.put_bgp_intent", side_effect=_capture):
-            deliver("bgp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("bgp", self.device.pk, mgmt.adapter_device_id)
 
         self.assertEqual(captured["routers"][0]["router_id"], "10.255.0.1")
 
@@ -1654,7 +1661,8 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
         from dcim.models import Interface
 
         from netbox_nso_plugin.bgp_reconciler import _reconcile_bgp_config
-        from netbox_nso_plugin.delivery import deliver
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         Interface.objects.create(device=self.device, name="Loopback0", type="virtual")
@@ -1677,7 +1685,7 @@ class TestReconcileBgpConfig(IntentPushResetMixin, TestCase):
             return {"device_id": adapter_device_id, "router_count": len(routers)}
 
         with patch("netbox_nso_plugin.adapter_client.put_bgp_intent", side_effect=_capture):
-            deliver("bgp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("bgp", self.device.pk, mgmt.adapter_device_id)
 
         peers = captured["routers"][0]["scopes"][0]["peers"]
         self.assertEqual(peers[0]["source"], "Loopback0")

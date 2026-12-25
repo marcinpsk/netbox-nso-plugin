@@ -252,9 +252,9 @@ class TestResyncStoreOnly(_CascadeFlushMixin, IntentPushResetMixin, TransactionT
         self.assertEqual(result, (["logging"], []))
 
     def test_normal_signal_push_has_no_store_only_flag(self):
-        from netbox_nso_plugin.delivery import deliver
+        from ._outbox_case import deliver_now
 
-        calls = self._recorded_requests(lambda: deliver("logging", self.device.pk, self.mgmt.adapter_device_id))
+        calls = self._recorded_requests(lambda: deliver_now("logging", self.device.pk, self.mgmt.adapter_device_id))
         self.assertEqual(len(calls), 1)
         params = calls[0].kwargs.get("params") or {}
         self.assertNotIn("store_only", params)

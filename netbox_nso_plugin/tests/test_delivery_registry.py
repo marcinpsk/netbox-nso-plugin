@@ -72,11 +72,11 @@ class TestDeliveryRegistry(SimpleTestCase):
         """A per-scope ``query_mode`` would make one scope's store-only resync its identity."""
         import dataclasses
 
-        from netbox_nso_plugin.delivery import DeliveryKey, deliver
+        from netbox_nso_plugin.delivery import DeliveryKey, send
 
         fields = {f.name for f in dataclasses.fields(DeliveryKey)}
         assert fields == {"key", "section", "label", "in_protocol", "marking_mode", "push_name"}
-        assert "mode" in inspect.signature(deliver).parameters
+        assert "mode" in inspect.signature(send).parameters
 
     def test_every_drift_scope_names_a_registered_delivery_key(self):
         """The two registries name one scope differently, so the mapping is checked, not trusted.
@@ -213,24 +213,23 @@ class TestDeliverySuccessHooks(IntentPushResetMixin, TestCase):
 
     def test_receipt_adapter_device_failure_uses_the_client_transport_exception(self):
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
 
-        from ._outbox_case import ReceiptAdapter
+        from ._outbox_case import ReceiptAdapter, deliver_now
 
         device, _mgmt = _fixture("transport", 7306)
         adapter = ReceiptAdapter()
         adapter.fail_devices = {7306}
         config, session = adapter.patches()
         with config, session, self.assertRaises(AdapterError):
-            deliver("vlan", device.pk, 7306)
+            deliver_now("vlan", device.pk, 7306)
 
     def test_a_static_route_delivery_records_the_settlement_expectation(self):
         from netbox_routing.models import StaticRoute
 
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.intent_generation import allocate_intent_generation
         from netbox_nso_plugin.models import NSOStaticRouteState
 
+        from ._outbox_case import deliver_now
         from ._static_route_case import _assign_without_push
 
         device, mgmt = _fixture("sr", 7301)
@@ -253,14 +252,15 @@ class TestDeliverySuccessHooks(IntentPushResetMixin, TestCase):
         echo = {"count": 1, "routes": [{"route_id": route.pk, "generation": generation, "fingerprint": "fp-1"}]}
 
         with patch("netbox_nso_plugin.adapter_client.put_static_route_intent", return_value=echo):
-            deliver("static_route", device.pk, 7301)
+            deliver_now("static_route", device.pk, 7301)
 
         state.refresh_from_db()
         assert (state.expected_generation, state.expected_fingerprint) == (generation, "fp-1")
 
     def test_a_route_policy_delivery_records_the_unsupported_members(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSORoutePolicyState
+
+        from ._outbox_case import deliver_now
 
         device, mgmt = _fixture("rp", 7302)
         with patch("netbox_nso_plugin.adapter_client.put_route_policy_intent"):
@@ -275,7 +275,7 @@ class TestDeliverySuccessHooks(IntentPushResetMixin, TestCase):
         response = {"unsupported_members": {"dr-cl-1": ["large:1:2:3"]}}
 
         with patch("netbox_nso_plugin.adapter_client.put_route_policy_intent", return_value=response):
-            deliver("route_policy", device.pk, 7302)
+            deliver_now("route_policy", device.pk, 7302)
 
         row.refresh_from_db()
         assert row.unsupported_members == ["large:1:2:3"]

@@ -327,11 +327,9 @@ def called_helper():
 
 class TestRendererCaptureSitesAreAuditFronted(SimpleTestCase):
     def test_public_and_recursive_capture_entry_points_call_the_audit(self):
-        delivery = _functions(PLUGIN / "delivery.py")
         drain = _functions(PLUGIN / "drain.py")
         views = _functions(PLUGIN / "views.py")
 
-        self.assertIn("audit_renderer_scopes", _calls(delivery["deliver"]))
         self.assertIn("audit_renderer_scopes", _calls(drain["claim"]))
         self.assertIn("audit_renderer_scopes", _reachable_calls(drain, "_drain_once"))
         self.assertIn("audit_renderer_scopes", _reachable_calls(views, "_prepare_apply"))
@@ -367,7 +365,6 @@ class TestRendererCaptureSitesAreAuditFronted(SimpleTestCase):
         self.assertEqual(
             found,
             {
-                ("delivery.py", "deliver", "render"),
                 # Readiness proves current ownership and content against captured selections.
                 ("deployment_checks.py", "check_active_streams", "delivery.render"),
                 # Probe admission checks the prepared selection digest before promotion.
