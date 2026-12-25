@@ -304,7 +304,7 @@
   "netbox_nso_plugin/tests/test_apply_settlement.py::TestAttemptSettlement::test_unknown_evidence_replays_the_identical_request_and_normalizes_the_local_attempt": 0.6433747510000103,
   "netbox_nso_plugin/tests/test_apply_settlement.py::TestAttemptSettlement::test_unknown_generation_status_is_a_non_actionable_contract_error": 0.6061957859999438,
   "netbox_nso_plugin/tests/test_apply_settlement.py::test_admission_validation_runs_without_the_view_module[admission_test_settings]": 6.752298942999914,
-  "netbox_nso_plugin/tests/test_apply_settlement.py::test_admission_validation_runs_without_the_view_module[netbox.settings]": 6.29410530999985,
+  "netbox_nso_plugin/tests/test_apply_settlement.py::test_admission_validation_runs_without_the_view_module[redis_isolated_settings]": 6.29410530999985,
   "netbox_nso_plugin/tests/test_apply_settlement.py::test_evidence_fixture_generations_match_the_adapter_evidence_field_set": 0.0020349839999198593,
   "netbox_nso_plugin/tests/test_authorization_denial_responses.py::TestDenialResponses::test_a_conflict_answers_its_authored_message": 1.0993965419999085,
   "netbox_nso_plugin/tests/test_authorization_denial_responses.py::TestDenialResponses::test_a_netbox_denial_without_text_answers_its_class_message": 0.03603068500001427,

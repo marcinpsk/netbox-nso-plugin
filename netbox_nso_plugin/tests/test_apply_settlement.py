@@ -172,10 +172,10 @@ print("views-loaded" if "netbox_nso_plugin.views" in sys.modules else "views-abs
 """
 
 
-@pytest.mark.parametrize("settings_module", ["netbox.settings", "admission_test_settings"])
+@pytest.mark.parametrize("settings_module", ["redis_isolated_settings", "admission_test_settings"])
 def test_admission_validation_runs_without_the_view_module(settings_module, tmp_path):
     # A fresh process: the test session has already imported views through the URLconf.
-    (tmp_path / "admission_test_settings.py").write_text("from netbox.settings import *\n", encoding="utf-8")
+    (tmp_path / "admission_test_settings.py").write_text("from redis_isolated_settings import *\n", encoding="utf-8")
     with override_settings(SETTINGS_MODULE=settings_module):
         env = dict(
             os.environ,
