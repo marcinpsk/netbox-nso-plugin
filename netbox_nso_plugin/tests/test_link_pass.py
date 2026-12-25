@@ -41,6 +41,24 @@ def tick(seconds: float = 200, rotations=None):
     RefreshDeviceSyncCacheJob._run(time.monotonic() + seconds, *rotations)
 
 
+def _backend_pid() -> int:
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_backend_pid()")
+        return cursor.fetchone()[0]
+
+
+def _waits_for_a_lock(pid: int, timeout: float = 10) -> bool:
+    """Return True once backend *pid* waits for a lock, or False after *timeout* seconds."""
+    limit = time.monotonic() + timeout
+    while time.monotonic() < limit:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = %s AND NOT granted)", [pid])
+            if cursor.fetchone()[0]:
+                return True
+        time.sleep(0.01)
+    return False
+
+
 class _PassCase(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
     def setUp(self):
         super().setUp()
@@ -1005,6 +1023,7 @@ class TestAddressDemand(_PassCase):
         row = manage(device, instance=self.instance, name="addr-rec-node")
         address = IPAddress.objects.create(address="192.0.2.121/32")
         held, outcome = threading.Event(), {}
+        recorder = _backend_pid()
 
         def save_the_address_slowly():
             close_old_connections()
@@ -1012,7 +1031,7 @@ class TestAddressDemand(_PassCase):
                 with transaction.atomic():
                     Device.objects.filter(pk=device.pk).update(primary_ip4=address)
                     held.set()
-                    time.sleep(1.5)
+                    outcome["recorder_waited"] = _waits_for_a_lock(recorder)
             except BaseException as exc:  # noqa: BLE001 (re-raised on the test thread)
                 outcome["error"] = exc
             finally:
@@ -1032,6 +1051,7 @@ class TestAddressDemand(_PassCase):
         saver.join(30)
         if "error" in outcome:
             raise outcome["error"]
+        self.assertTrue(outcome["recorder_waited"], "the record never waited for the address save")
         self.assertEqual(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"], "192.0.2.120")
         current = NSODeviceManagement.objects.get(pk=row.pk)
         self.assertEqual((current.link_served, current.link_requested), (requested, requested + 1))
@@ -1045,6 +1065,7 @@ class TestAddressDemand(_PassCase):
         device = make_device("addr-oob", address="192.0.2.130/32")
         row = manage(device, instance=self.instance, name="addr-oob-node")
         held, outcome = threading.Event(), {}
+        recorder = _backend_pid()
 
         def add_an_oob_address_slowly():
             close_old_connections()
@@ -1053,7 +1074,7 @@ class TestAddressDemand(_PassCase):
                     oob = IPAddress.objects.create(address="198.51.100.130/32")
                     Device.objects.filter(pk=device.pk).update(oob_ip=oob)
                     held.set()
-                    time.sleep(1.5)
+                    outcome["recorder_waited"] = _waits_for_a_lock(recorder)
             except BaseException as exc:  # noqa: BLE001 (re-raised on the test thread)
                 outcome["error"] = exc
             finally:
@@ -1073,6 +1094,7 @@ class TestAddressDemand(_PassCase):
         saver.join(30)
         if "error" in outcome:
             raise outcome["error"]
+        self.assertTrue(outcome["recorder_waited"], "the record never waited for the address save")
         self.assertIsNone(self.adapter.link_requests()[-1]["body"]["control"]["oob_ip"])
         current = NSODeviceManagement.objects.get(pk=row.pk)
         self.assertEqual((current.link_served, current.link_requested), (requested, requested + 1))
@@ -1087,8 +1109,9 @@ class TestAddressDemand(_PassCase):
         requested = NSODeviceManagement.objects.get(pk=row.pk).link_requested
         device.primary_ip4 = IPAddress.objects.create(address="192.0.2.141/32")
         device.name = "lk-addr-part-renamed"
-        with transaction.atomic():
-            device.save(update_fields=["name"])
+        for fields in (["name"], ["oob_ip"]):
+            with self.subTest(update_fields=fields), transaction.atomic():
+                device.save(update_fields=fields)
         self.assertEqual(NSODeviceManagement.objects.get(pk=row.pk).link_requested, requested)
 
     def test_an_address_deleted_after_the_footprint_read_does_not_stop_the_tick(self):

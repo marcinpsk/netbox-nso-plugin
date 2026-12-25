@@ -701,9 +701,6 @@ def link_after_commit(sender, instance, created, update_fields=None, **kwargs):
 
 
 _DEVICE_ADDRESS_FIELDS = ("primary_ip4_id", "primary_ip6_id", "oob_ip_id")
-_DEVICE_ADDRESS_NAMES = frozenset(
-    {*_DEVICE_ADDRESS_FIELDS, *(name.removesuffix("_id") for name in _DEVICE_ADDRESS_FIELDS)}
-)
 
 
 @receiver(pre_save, sender="dcim.Device")
@@ -718,16 +715,19 @@ def _remember_device_addresses(sender, instance, update_fields=None, **kwargs):
     from .intent_state import _ACTIVE_PERMIT
     from .models import NSODeviceManagement
 
-    instance._nso_stored_addresses = None
+    instance._nso_address_changed = False
     instance._nso_row_locked = False
-    # A partial save that names no address field writes none, whatever the instance holds.
-    if instance.pk is None or (update_fields is not None and not set(update_fields) & _DEVICE_ADDRESS_NAMES):
+    if instance.pk is None:
         return
-    stored = sender.objects.filter(pk=instance.pk).values_list(*_DEVICE_ADDRESS_FIELDS).first()
-    instance._nso_stored_addresses = stored
-    changed = stored is not None and stored != tuple(getattr(instance, name) for name in _DEVICE_ADDRESS_FIELDS)
+    # A partial save writes only the address fields it names, whatever else the instance holds.
+    named = set(update_fields or ())
+    written = [name for name in _DEVICE_ADDRESS_FIELDS if update_fields is None or {name, name[:-3]} & named]
+    if not written:
+        return
+    stored = sender.objects.filter(pk=instance.pk).values_list(*written).first()
+    instance._nso_address_changed = stored is not None and stored != tuple(getattr(instance, name) for name in written)
     # An intent permit already holds the row; an autocommit save holds no lock across the demand write.
-    if changed and connection.in_atomic_block and _ACTIVE_PERMIT.get() is None:
+    if instance._nso_address_changed and connection.in_atomic_block and _ACTIVE_PERMIT.get() is None:
         # of=self and no default ordering: ordering by the device FK would join and lock dcim_device.
         list(NSODeviceManagement.objects.select_for_update(of=("self",)).filter(device_id=instance.pk).order_by())
         instance._nso_row_locked = True
@@ -739,8 +739,7 @@ def _request_link_on_address_change(sender, instance, created, **kwargs):
     from . import link_runner
     from .models import NSODeviceManagement
 
-    stored = getattr(instance, "_nso_stored_addresses", None)
-    if created or stored is None or stored == tuple(getattr(instance, name) for name in _DEVICE_ADDRESS_FIELDS):
+    if created or not getattr(instance, "_nso_address_changed", False):
         return
     rows = NSODeviceManagement.objects.filter(device_id=instance.pk)
     if getattr(instance, "_nso_row_locked", False):
