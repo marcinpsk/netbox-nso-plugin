@@ -630,9 +630,17 @@ def _record(claimed: ClaimedLink, answer: _Answer) -> tuple[LinkRun, tuple | Non
             invalidate_delivery_baselines(row.device_id)
             blanked = invalidate_source_admissions(row)
             values["reset_pending_source_epoch"] = response["source_epoch"] if blanked else None
+        from dcim.models import Device
+
         from .onboarding import device_mgmt_addresses
 
-        if list(device_mgmt_addresses(row.device)) != [target["primary_ip"], target["oob_ip"]]:
+        # Under the device row lock, after the management row: an address save in flight is read after its commit.
+        device = (
+            Device.objects.select_for_update(of=("self",))
+            .select_related("primary_ip4", "primary_ip6", "oob_ip")
+            .get(pk=row.device_id)
+        )
+        if list(device_mgmt_addresses(device)) != [target["primary_ip"], target["oob_ip"]]:
             values["link_requested"] = F("link_requested") + 1
         bound = row.link_bound or {}
         _write(row, **values)

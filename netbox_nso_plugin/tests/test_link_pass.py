@@ -995,6 +995,45 @@ class TestAddressDemand(_PassCase):
         self.assertTrue(outcome["row"].link_ready, "the first link served the old address")
         self.assertTrue(NSODeviceManagement.objects.get(pk=outcome["row"].pk).link_owed)
 
+    def test_a_link_recorded_during_an_uncommitted_address_save_reads_the_saved_address(self):
+        """The record compares the sent addresses under the device row lock, so it waits for the save."""
+        from dcim.models import Device
+        from django.db import close_old_connections
+        from ipam.models import IPAddress
+
+        device = make_device("addr-rec", address="192.0.2.120/32")
+        row = manage(device, instance=self.instance, name="addr-rec-node")
+        address = IPAddress.objects.create(address="192.0.2.121/32")
+        held, outcome = threading.Event(), {}
+
+        def save_the_address_slowly():
+            close_old_connections()
+            try:
+                with transaction.atomic():
+                    Device.objects.filter(pk=device.pk).update(primary_ip4=address)
+                    held.set()
+                    time.sleep(1.5)
+            except BaseException as exc:  # noqa: BLE001 (re-raised on the test thread)
+                outcome["error"] = exc
+            finally:
+                held.set()
+                connection.close()
+
+        saver = threading.Thread(target=save_the_address_slowly)
+
+        def save_during_the_request(method, path, body):
+            if not saver.is_alive() and not held.is_set():
+                saver.start()
+                self.assertTrue(held.wait(30), "the address save never started")
+
+        self.adapter.before_apply = save_during_the_request
+        self.assertEqual(run_link(row.pk, deadline=deadline()).result, LinkResult.LINKED)
+        saver.join(30)
+        if "error" in outcome:
+            raise outcome["error"]
+        self.assertEqual(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"], "192.0.2.120")
+        self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_owed)
+
     def test_an_address_deleted_after_the_footprint_read_does_not_stop_the_tick(self):
         """The claim reads the footprint again when an address it read is deleted before its lock."""
         from dcim.models import Device
