@@ -185,9 +185,9 @@ def _observe_live_read_state(device, mgmt):
     except Exception:  # noqa: BLE001 — the tab must never 500 on read-state bookkeeping
         logger.exception("read-state observation failed for device %s", device.pk)
     try:
-        mgmt.refresh_from_db()
+        mgmt.refresh_for_its_device()
     except type(mgmt).DoesNotExist:
-        # The row was deleted during this render: the page shows the state it read.
+        # The row was deleted or moved to another device during this render: the page shows the state it read.
         return [], None
     unknown = [{"family": f, "read_state": families[f]} for f in sorted(set(families) - set(ALL_FAMILY_KEYS))]
     mismatch = None
@@ -231,9 +231,9 @@ def _serving_adapter_device(mgmt, adapter_device):
             link_runner.request_divergent_link(mgmt)
         try:
             # The whole row for the page: markers and identity that a concurrent read or link wrote.
-            mgmt.refresh_from_db()
+            mgmt.refresh_for_its_device()
         except NSODeviceManagement.DoesNotExist:
-            logger.info("NSO tab: management row %s was deleted during the render", mgmt.pk)
+            logger.info("NSO tab: management row %s was deleted or moved to another device during the render", mgmt.pk)
     return current
 
 

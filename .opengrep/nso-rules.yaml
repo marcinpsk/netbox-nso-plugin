@@ -1502,3 +1502,11 @@ rules:
     paths:
       include: ["netbox_nso_plugin/**/*.py"]
       exclude: ["**/tests/**", "netbox_nso_plugin/provision_lifecycle.py"]
+
+  - id: nso-render-whole-row-reload
+    languages: [python]
+    severity: ERROR
+    message: A page reloads a management row with refresh_for_its_device(), or names its fields, so that a row moved to another device during the request does not reach the page.
+    pattern: $ROW.refresh_from_db()
+    paths:
+      include: ["netbox_nso_plugin/views.py", "netbox_nso_plugin/onboarding.py"]

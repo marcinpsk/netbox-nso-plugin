@@ -4166,3 +4166,12 @@ def bare_device_delete(adapter_client, device_id):
     delete_provisioned_device(device_id)
     # ok: nso-bare-device-delete-outside-provision
     adapter_client.get_device(device_id)
+
+
+def render_reloads_the_row(mgmt):
+    # ruleid: nso-render-whole-row-reload
+    mgmt.refresh_from_db()
+    # ok: nso-render-whole-row-reload
+    mgmt.refresh_for_its_device()
+    # ok: nso-render-whole-row-reload
+    mgmt.refresh_from_db(fields=["intent_push_errors"])

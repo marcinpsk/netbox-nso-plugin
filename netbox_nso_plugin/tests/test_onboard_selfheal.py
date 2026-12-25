@@ -204,6 +204,30 @@ class TestAdvanceStaleOnboardingSweep(TestCase):
                 self.assertEqual(mgmt.onboard_status, "provision_failed")
                 self.assertTrue(mgmt.onboard_error)
 
+    def test_a_row_moved_after_its_completion_reports_gone(self):
+        """The poll reloads the row only while it belongs to the device that the caller read."""
+        from netbox_nso_plugin import provision_lifecycle
+        from netbox_nso_plugin.onboarding import advance_provisioning
+
+        mgmt, _attempt = self._provisioning("sweep-moved", "J-MOVED")
+        other = _device("sweep-moved-other")
+        real_sweep = provision_lifecycle.sweep_provision_tombstones
+
+        def complete_then_move(*args, **kwargs):
+            outcome = real_sweep(*args, **kwargs)
+            NSODeviceManagement.objects.filter(pk=mgmt.pk).update(device_id=other.pk, onboard_error="moved row")
+            return outcome
+
+        with (
+            patch("netbox_nso_plugin.adapter_client.get_provision_attempt", return_value=_SUCCEEDED_OK),
+            patch("netbox_nso_plugin.provision_lifecycle.sweep_provision_tombstones", side_effect=complete_then_move),
+        ):
+            result = advance_provisioning(mgmt)
+
+        self.assertEqual(result, {"status": "deleted", "error": None})
+        self.assertNotEqual(mgmt.onboard_error, "moved row")
+        self.assertEqual(NSODeviceManagement.objects.get(pk=mgmt.pk).device_id, other.pk)
+
     def test_untracked_failure_does_not_overwrite_concurrent_completion(self):
         from netbox_nso_plugin.management_lifecycle import save_management
         from netbox_nso_plugin.onboarding import advance_provisioning

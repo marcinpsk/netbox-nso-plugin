@@ -551,6 +551,66 @@ class TestLinkDisplay(_ViewCase):
         self.assertEqual(response.status_code, 200)
         self.assertFalse(NSODeviceManagement.objects.filter(pk=self.row.pk).exists())
 
+    def mover(self):
+        """Return a callable that moves the row to another device, as an operator edit during the render does."""
+        other = make_device("views-moved", 3)
+        return lambda: NSODeviceManagement.objects.filter(pk=self.row.pk).update(
+            device_id=other.pk, nso_device_name="moved-node"
+        )
+
+    def assert_tab_shows_its_own_device(self, response):
+        self.assertEqual(response.status_code, 200)
+        mgmt = response.context["mgmt"]
+        self.assertEqual((mgmt.device_id, mgmt.nso_device_name), (self.device.pk, "views-node"))
+        self.assertNotContains(response, "moved-node")
+
+    def test_a_row_moved_during_a_divergent_read_does_not_reach_the_tab(self):
+        """The reload after the link request loads the row only while it belongs to the authorized device."""
+        from netbox_nso_plugin import adapter_client
+
+        row = self.serve()
+        self.adapter.devices[row.adapter_device_id]["source_epoch"] = 2
+        real_get_device = adapter_client.get_device
+        move = self.mover()
+
+        def moved_meanwhile(device_id):
+            move()
+            return real_get_device(device_id)
+
+        with (
+            patch("netbox_nso_plugin.adapter_client.get_device", side_effect=moved_meanwhile),
+            patch("netbox_nso_plugin.adapter_client.get_device_read_state", return_value={"families": {}}),
+        ):
+            self.assert_tab_shows_its_own_device(self.tab())
+
+    def test_a_row_moved_during_a_not_found_read_does_not_reach_the_tab(self):
+        """The ``not_found`` path reaches the same reload, with the same device scope."""
+        from netbox_nso_plugin import adapter_client
+
+        row = self.serve()
+        real_get_device = adapter_client.get_device
+        move = self.mover()
+
+        def moved_and_gone(device_id):
+            move()
+            self.adapter.devices.pop(row.adapter_device_id)
+            return real_get_device(device_id)
+
+        with patch("netbox_nso_plugin.adapter_client.get_device", side_effect=moved_and_gone):
+            self.assert_tab_shows_its_own_device(self.tab())
+
+    def test_a_row_moved_during_the_read_state_fetch_does_not_reach_the_tab(self):
+        """The reload after the read-state observation of a served row has the same device scope."""
+        self.serve()
+        move = self.mover()
+
+        def moved_meanwhile(_device_id):
+            move()
+            return {"families": {}}
+
+        with patch("netbox_nso_plugin.adapter_client.get_device_read_state", side_effect=moved_meanwhile):
+            self.assert_tab_shows_its_own_device(self.tab())
+
     def test_the_tab_does_not_mirror_an_unowned_same_name_device(self):
         """F16: an adapter device with the row's id and NSO name but no NetBox owner does not serve the row."""
         adapter_device_id = self.adapter.add_device(
