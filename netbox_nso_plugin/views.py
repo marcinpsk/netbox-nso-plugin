@@ -185,9 +185,9 @@ def _observe_live_read_state(device, mgmt):
     except Exception:  # noqa: BLE001 — the tab must never 500 on read-state bookkeeping
         logger.exception("read-state observation failed for device %s", device.pk)
     try:
-        mgmt.refresh_for_its_device()
+        mgmt.refresh_if_same_source()
     except type(mgmt).DoesNotExist:
-        # The row was deleted or moved to another device during this render: the page shows the state it read.
+        # The row was deleted, moved, or rebound during this render: the page shows the state it read.
         return [], None
     unknown = [{"family": f, "read_state": families[f]} for f in sorted(set(families) - set(ALL_FAMILY_KEYS))]
     mismatch = None

@@ -693,7 +693,7 @@ def advance_provisioning(mgmt) -> dict:
     except AdapterError as exc:
         return {"status": "provisioning", "poll_error": public_error_message(exc)}
     try:
-        mgmt.refresh_for_its_device()
+        mgmt.refresh_if_same_source()
     except NSODeviceManagement.DoesNotExist:
         return {"status": "deleted", "error": None}
     return {"status": mgmt.onboard_status or "ready", "error": mgmt.onboard_error}

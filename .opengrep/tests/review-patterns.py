@@ -4172,6 +4172,6 @@ def render_reloads_the_row(mgmt):
     # ruleid: nso-render-whole-row-reload
     mgmt.refresh_from_db()
     # ok: nso-render-whole-row-reload
-    mgmt.refresh_for_its_device()
+    mgmt.refresh_if_same_source()
     # ok: nso-render-whole-row-reload
     mgmt.refresh_from_db(fields=["intent_push_errors"])

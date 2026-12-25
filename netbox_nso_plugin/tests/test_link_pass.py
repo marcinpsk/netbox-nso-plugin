@@ -344,6 +344,20 @@ class TestDivergence(_PassCase):
         self.assertEqual((dashboard[0].device_id, dashboard[0].link_requested, dashboard[0].adapter_link_error), listed)
         self.assertFalse(dashboard[0].link_owed)
 
+    def test_a_dashboard_row_rebound_during_the_render_keeps_the_source_it_was_listed_with(self):
+        """A row that moved to another NSO instance and name keeps the source the dashboard listed it with."""
+        from netbox_nso_plugin.sync_cache import refresh_sync_caches
+
+        dashboard = [self._served_read()]
+        listed = (dashboard[0].nso_instance_id, dashboard[0].nso_device_name, dashboard[0].link_requested)
+        NSODeviceManagement.objects.filter(pk=self.row.pk).update(
+            nso_instance_id=make_instance("div-other").pk, nso_device_name="rebound-node"
+        )
+        refresh_sync_caches(dashboard, snapshot=(dashboard, {}, {}))
+        self.assertEqual(
+            (dashboard[0].nso_instance_id, dashboard[0].nso_device_name, dashboard[0].link_requested), listed
+        )
+
     def hold_lock(self, statement_or_rows, seconds=15):
         """Hold a lock in another connection until cleanup; *statement_or_rows* is SQL or a queryset."""
         locked, release = threading.Event(), threading.Event()

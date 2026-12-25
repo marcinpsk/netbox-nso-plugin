@@ -853,9 +853,12 @@ class NSODeviceManagement(NetBoxModel):
                 "A provision is in progress for this device. Change its device or source after it ends."
             )
 
-    def refresh_for_its_device(self) -> None:
-        """Reload the whole row only while it belongs to the device this instance read, else raise DoesNotExist."""
-        self.refresh_from_db(from_queryset=type(self).objects.filter(device_id=self.device_id))
+    def refresh_if_same_source(self) -> None:
+        """Reload the whole row while its device and NSO source are as this instance read them, else raise DoesNotExist."""
+        from .link_runner import SOURCE_INPUT_FIELDS
+
+        same = {field: getattr(self, field) for field in SOURCE_INPUT_FIELDS}
+        self.refresh_from_db(from_queryset=type(self).objects.filter(**same))
 
     @property
     def link_owed(self) -> bool:

@@ -298,7 +298,7 @@ def request_divergent_link(management, *, deadline: float | None = None) -> bool
     (newer demand, a claim, a refusal and its backoff) keeps its state. A lock wait that passes
     :data:`DIVERGENT_REQUEST_LOCK_SECONDS`, or the monotonic *deadline*, raises the lock-wait error,
     and the caller skips the row. Afterwards *management* holds the whole current row, unless the
-    row was deleted or moved to another device.
+    row was deleted or its device or NSO source changed.
     """
     from .jobs import lock_waits_until
     from .models import NSODeviceManagement
@@ -327,9 +327,9 @@ def request_divergent_link(management, *, deadline: float | None = None) -> bool
             NSODeviceManagement.objects.filter(pk=management.pk).update(link_requested=F("link_requested") + 1)
         # In the transaction: a table lock queued behind it cannot hold the reload after the commit.
         try:
-            management.refresh_for_its_device()
+            management.refresh_if_same_source()
         except NSODeviceManagement.DoesNotExist:
-            logger.info("Management row %s was deleted or moved during its link check", management.pk)
+            logger.info("Management row %s was deleted or rebound during its link check", management.pk)
     return observed is not None
 
 
