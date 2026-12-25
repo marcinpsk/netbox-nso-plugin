@@ -8,10 +8,10 @@ callback channel cannot — an invalid adapter-to-NetBox token answers 401 on ev
 notification while the plugin's own reads stay healthy. A retry that rides the channel it
 retries is not a retry, which is why no test here sends a second callback.
 
-The sweep also depends on the link repair that runs before it, so two of its properties are
-pinned here rather than in the sync-cache suite: a device repaired in this tick is settled
-on its **new** adapter id in the **same** tick, and the repair's per-run cap rotates rather
-than starving whatever sits behind a permanently broken head.
+The sweep also depends on the link pass that runs before it (#1930), so two of its properties
+are pinned here rather than in the link suites: a device relinked in this tick is settled on
+its **new** adapter id in the **same** tick, and the link pass's per-run cap rotates rather
+than starving whatever sits behind a permanently failing head.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from ._outbox_case import enqueue, mirror_update, own_vlan, without_commit_drain
-from ._settlement_adapter import FakeAdapter
+from ._settlement_adapter import FakeAdapter, _Handler
 from ._settlement_case import (
     _CarrierCase,
     _make_device,
@@ -158,24 +158,23 @@ class TestTheScheduledTickIsAnIndependentClock(_CarrierCase):
 
 
 class TestTheSameTickSettlesARepairedDevice(_SettlementCase):
-    """S5.6b — a mapping repaired in this tick is settled on its NEW id, in this tick.
+    """S5.6b: a link that rebinds in this tick is settled on its NEW id, in this tick.
 
-    Ordering the sweep after the repair is not enough on its own: the repair writes the
-    database and leaves the caller's row object holding ``None`` (reused) or the dead id
-    (missing), and the real re-onboard runs in an ``on_commit`` callback that re-fetches by
-    pk. ``_MOVED``, which does mutate the caller's object, is the control.
+    Ordering the sweep after the link pass is not enough on its own: the link pass records the
+    new id in the database, so the sweep must read the row again rather than use the tick's
+    first snapshot of it.
     """
 
     adapter_factory = ApplyingAdapter
 
     def _settle_after_repair(self, tag, octet, stored_id, expected_id, *, seed):
-        """Run one tick over a device whose mapping *seed* has broken, and assert both halves."""
+        """Run one tick over a device whose adapter device *seed* has changed, and assert both halves."""
         device = _make_device(tag)
         mgmt = _make_mgmt(device, tag, stored_id)
         sr = _route(f"10.44.{octet}.0/24", f"10.44.{octet}.1", devices=[device])
         state = _own(sr, mgmt, generation=205)
         seed(device)
-        # The settlement waits on the id the repair will produce, so a sweep that polled the
+        # The settlement waits on the id the link will produce, so a sweep that polled the
         # stale one would find nothing at all.
         enqueue(device, "static_route")
 
@@ -183,7 +182,7 @@ class TestTheSameTickSettlesARepairedDevice(_SettlementCase):
 
         mgmt.refresh_from_db()
         state.refresh_from_db()
-        assert mgmt.adapter_device_id == expected_id, "the link repair did not run"
+        assert mgmt.adapter_device_id == expected_id, "the link did not run"
         assert self.adapter.store.feed_requests, "the sweep skipped the repaired device entirely"
         # Every request, not just the last: a stale id anywhere in the pass is the defect.
         assert {r[0] for r in self.adapter.store.feed_requests} == {expected_id}, (
@@ -192,10 +191,9 @@ class TestTheSameTickSettlesARepairedDevice(_SettlementCase):
         assert state.status == "in_sync", "the repaired device waits another five minutes to settle"
 
     def test_the_same_tick_settles_a_repaired_device_moved(self):
-        """Control: `_MOVED` adopts the new id ON the caller's object, so it cannot regress."""
+        """The adapter holds our NetBox device under a different id: the link rebinds to it."""
 
         def seed(device):
-            # Our node is present under a different id — the adapter row moved.
             self.adapter.store.add_device(
                 nso_instance="se-moved-inst",
                 nso_device_name="nso-se-moved",
@@ -206,11 +204,9 @@ class TestTheSameTickSettlesARepairedDevice(_SettlementCase):
         self._settle_after_repair("moved", 1, 100, 101, seed=seed)
 
     def test_the_same_tick_settles_a_repaired_device_reused(self):
-        """`_REUSED` blanks the caller's id, so a sweep over the stale list would SKIP it."""
+        """Our stored id belongs to another adapter device: the link creates the next id, 201."""
 
         def seed(_device):
-            # Our stored id belongs to somebody else, and our node is nowhere: the pointer is
-            # dropped and the re-onboard mints the next id, 201.
             self.adapter.store.add_device(
                 nso_instance="other-inst", nso_device_name="other-node", netbox_device_id=None, device_id=200
             )
@@ -221,7 +217,7 @@ class TestTheSameTickSettlesARepairedDevice(_SettlementCase):
         """`_MISSING` leaves the DEAD id on the caller's object, so a stale sweep would poll it."""
 
         def seed(_device):
-            """Nothing in the adapter at all: the scope push 404s and the re-onboard mints id 1."""
+            """Nothing in the adapter at all: the link creates id 1."""
 
         self._settle_after_repair("reonboard", 3, 300, 1, seed=seed)
 
@@ -246,13 +242,17 @@ class TestTheSameTickSettlesARepairedDevice(_SettlementCase):
         settle_attempts.assert_not_called()
 
 
-class TestTheRepairCapRotates(_SettlementCase):
-    """S5.6d — a bounded loop over a fleet needs a durable least-recently-attempted order."""
+class TestTheLinkCapRotates(_SettlementCase):
+    """S5.6d: a bounded loop over a fleet needs a durable least-recently-attempted order.
+
+    The link claim stamps ``adapter_link_attempted_at``, and the link pass runs the owed rows
+    least recently attempted first, at most ``MAX_LINK_RUNS_PER_RUN`` per tick.
+    """
 
     adapter_factory = ApplyingAdapter
 
     def _broken_row(self, index):
-        """A management row pointing at an adapter device that does not exist."""
+        """A served management row whose adapter device does not exist."""
         device = _make_device(f"starve{index}")
         return device, _make_mgmt(device, f"starve{index}", 900 + index)
 
@@ -278,34 +278,45 @@ class TestTheRepairCapRotates(_SettlementCase):
                 self.assertEqual(evidence["attempts"], [])
                 self.assertEqual(evidence["unknown_apply_attempt_ids"], [str(attempt.pk)])
 
-    def test_a_failing_head_cannot_starve_a_repairable_tail_row(self):
-        from netbox_nso_plugin import adapter_client
-        from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.sync_cache import MAX_RELINKS_PER_RUN
+    def _refuse_links_of(self, device_ids):
+        """Make the adapter refuse the link of each NetBox device in *device_ids*."""
+        real_do_put = _Handler.do_PUT
 
-        rows = [self._broken_row(i) for i in range(MAX_RELINKS_PER_RUN + 1)]
+        def do_put(handler):
+            if handler.path.endswith("/link") and int(handler.path.split("/")[4]) in device_ids:
+                handler._drain()
+                detail = {"reason": "identity_claimed"}
+                handler._send(409, {"error": {"code": "conflict", "message": "claimed", "detail": detail}})
+                return
+            real_do_put(handler)
+
+        return patch.object(_Handler, "do_PUT", do_put)
+
+    def test_a_failing_head_cannot_starve_a_linkable_tail_row(self):
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from netbox_nso_plugin.link_runner import MAX_LINK_RUNS_PER_RUN
+        from netbox_nso_plugin.models import NSODeviceManagement
+
+        rows = [self._broken_row(i) for i in range(MAX_LINK_RUNS_PER_RUN + 1)]
         tail_device, tail_mgmt = rows[-1]
         sr = _route("10.45.0.0/16", "10.45.0.1", devices=[tail_device])
         state = _own(sr, tail_mgmt, generation=206)
-        # The tail's repair mints adapter id 1 (nothing else is registered), and its
+        # The tail's link creates adapter id 1 (nothing else is registered), and its
         # settlement is already waiting there.
         enqueue(tail_device, "static_route")
+        doomed = [mgmt.pk for _device, mgmt in rows[:-1]]
 
-        doomed = {mgmt.nso_device_name for _device, mgmt in rows[:-1]}
-        real_onboard = adapter_client.onboard_device
-
-        def onboard(nso_instance, nso_device_name, netbox_device_id):
-            if nso_device_name in doomed:
-                # The failure the on_commit callback swallows, so the attempt still counts.
-                raise AdapterError("NSO refuses this node", code="nso_error")
-            return real_onboard(nso_instance, nso_device_name, netbox_device_id)
-
-        with patch("netbox_nso_plugin.adapter_client.onboard_device", side_effect=onboard):
+        with self._refuse_links_of({device.pk for device, _mgmt in rows[:-1]}):
             self._tick()
             tail_mgmt.refresh_from_db()
             assert tail_mgmt.adapter_link_attempted_at is None, "the setup did not put the tail behind the cap"
             state.refresh_from_db()
-            assert state.status in {"accepted", "deploying"}, "unrepaired mapping received a certificate"
+            assert state.status in {"accepted", "deploying"}, "an unlinked row received a certificate"
+            # The refusal backoff has passed: the order alone must now put the tail first.
+            NSODeviceManagement.objects.filter(pk__in=doomed).update(link_retry_at=timezone.now() - timedelta(hours=1))
 
             self._tick()
 
@@ -315,16 +326,15 @@ class TestTheRepairCapRotates(_SettlementCase):
         assert tail_mgmt.adapter_device_id == 1
         assert state.status == "in_sync", "the starved row's settlement never used a live id"
 
-    def test_a_repair_save_failure_rotates_without_committing_content_changes(self):
+    def test_a_link_record_failure_rotates_without_committing_content_changes(self):
         from django.db import connection
         from psycopg import sql
 
-        from netbox_nso_plugin import sync_cache
+        from netbox_nso_plugin import link_runner
         from netbox_nso_plugin.models import NSOIntentRevision
 
         head_device, head = self._broken_row(0)
         _tail_device, tail = self._broken_row(1)
-        mirror_update(head, adapter_link_error="")
         original_adapter_id = head.adapter_device_id
         revisions = NSOIntentRevision.objects.filter(device=head_device).order_by("scope")
         original_revisions = list(revisions.values_list("scope", "revision"))
@@ -332,20 +342,23 @@ class TestTheRepairCapRotates(_SettlementCase):
         with connection.cursor() as cursor:
             cursor.execute(
                 sql.SQL(
-                    "CREATE FUNCTION pg_temp.reject_link_repair() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                    "CREATE FUNCTION pg_temp.reject_link_record() RETURNS trigger LANGUAGE plpgsql AS $$ "
                     "BEGIN IF NEW.id = {} THEN "
-                    "RAISE check_violation USING MESSAGE = 'Repair save rejected by the test'; "
+                    "RAISE check_violation USING MESSAGE = 'Link record rejected by the test'; "
                     "END IF; RETURN NEW; END $$"
                 ).format(sql.Literal(head.pk))
             )
             cursor.execute(
                 sql.SQL(
-                    "CREATE TRIGGER reject_link_repair BEFORE UPDATE OF nso_device_name ON {} "
-                    "FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_link_repair()"
+                    "CREATE TRIGGER reject_link_record BEFORE UPDATE OF adapter_device_id ON {} "
+                    "FOR EACH ROW EXECUTE FUNCTION pg_temp.reject_link_record()"
                 ).format(table)
             )
         try:
-            with patch.object(sync_cache, "MAX_RELINKS_PER_RUN", 1):
+            with (
+                patch.object(link_runner, "MAX_LINK_RUNS_PER_RUN", 1),
+                self.assertLogs("netbox_nso_plugin.link_runner", "ERROR"),
+            ):
                 self._tick()
                 tail.refresh_from_db()
                 self.assertIsNone(tail.adapter_link_attempted_at)
@@ -355,19 +368,22 @@ class TestTheRepairCapRotates(_SettlementCase):
             tail.refresh_from_db()
             self.assertIsNotNone(head.adapter_link_attempted_at)
             self.assertEqual(head.adapter_device_id, original_adapter_id)
+            self.assertTrue(head.link_owed)
             self.assertEqual(list(revisions.values_list("scope", "revision")), original_revisions)
             self.assertIsNotNone(tail.adapter_link_attempted_at)
-            self.assertEqual(tail.adapter_device_id, 1)
+            # The head's unrecorded link took adapter id 1 in the adapter.
+            self.assertEqual(tail.adapter_device_id, 2)
+            self.assertTrue(tail.link_ready)
         finally:
             with connection.cursor() as cursor:
-                cursor.execute(sql.SQL("DROP TRIGGER reject_link_repair ON {}").format(table))
-                cursor.execute("DROP FUNCTION pg_temp.reject_link_repair()")
+                cursor.execute(sql.SQL("DROP TRIGGER reject_link_record ON {}").format(table))
+                cursor.execute("DROP FUNCTION pg_temp.reject_link_record()")
 
-    def test_repair_convergence_is_ceil_b_over_c_ticks(self):
+    def test_link_convergence_is_ceil_b_over_c_ticks(self):
         """The weaker case, which the fairness fix is NOT needed for — and so cannot prove."""
-        from netbox_nso_plugin.sync_cache import MAX_RELINKS_PER_RUN
+        from netbox_nso_plugin.link_runner import MAX_LINK_RUNS_PER_RUN
 
-        count = 2 * MAX_RELINKS_PER_RUN + 1
+        count = 2 * MAX_LINK_RUNS_PER_RUN + 1
         rows = [self._broken_row(i) for i in range(count)]
         _tail_device, tail_mgmt = rows[-1]
 
@@ -382,6 +398,7 @@ class TestTheRepairCapRotates(_SettlementCase):
         self._tick()
         tail_mgmt.refresh_from_db()
         assert tail_mgmt.adapter_link_attempted_at is not None, "convergence is slower than ceil(B / C) ticks"
+        assert tail_mgmt.link_ready
 
 
 class TestTheClockDoesNotJudgeAnOrphanAttempt(_CarrierCase):

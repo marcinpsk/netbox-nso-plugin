@@ -15,7 +15,7 @@ from .models import (
     NSODeviceManagement,
 )
 
-PLUGIN_MIGRATION_HEAD = "0049_nsodevicemanagement_adapter_link_attempt"
+PLUGIN_MIGRATION_HEAD = "0050_adapter_link_job"
 
 
 def check_contracts():

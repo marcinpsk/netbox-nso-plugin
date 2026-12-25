@@ -2208,6 +2208,12 @@ def _lock_rows(rows: tuple[SourceRow, ...], *, level: int, ranks: tuple[str, ...
             list(model.objects.select_for_update(of=("self",)).filter(pk__in=pks).order_by("pk"))
 
 
+def renderer_device_ids(instance) -> set[int]:
+    """Return the devices whose renderers read *instance*. A footprint that holds it must name each one."""
+    spec = _REGISTRY[instance._meta.label_lower]
+    return {device_id for device_id, _scope in spec.resolver(instance, spec)}
+
+
 def _revalidate_sources(footprint: MutationFootprint) -> None:
     expected_devices = set(footprint.device_ids)
     static_route_assignment = SourceRow("netbox_routing.staticroute_devices", None) in footprint.source_rows
@@ -2222,8 +2228,7 @@ def _revalidate_sources(footprint: MutationFootprint) -> None:
         instance = apps.get_model(row.model_label).objects.filter(pk=row.pk).first()
         if instance is None:
             raise RendererTargetsChanged(f"{row.model_label} row {row.pk!r} disappeared during acquisition")
-        resolved_devices = {device_id for device_id, _scope in spec.resolver(instance, spec)}
-        if not resolved_devices <= expected_devices:
+        if not renderer_device_ids(instance) <= expected_devices:
             raise RendererTargetsChanged(
                 f"{row.model_label} row {row.pk!r} changed its renderer targets during acquisition"
             )
@@ -2563,8 +2568,11 @@ def locked_mirror_refresh(instance, update_fields):
         yield locked
 
 
-def update_mirror_fields(instance, **values):
-    """Lock and save lifecycle fields, guarding registered renderer inputs."""
+def update_mirror_fields(instance, *, expected=None, **values):
+    """Lock and save lifecycle fields, guarding registered renderer inputs.
+
+    With *expected*, save only when the locked row still has those field values; else return None.
+    """
     from .signals import suppress_intent_push
 
     fields = frozenset(values)
@@ -2576,6 +2584,8 @@ def update_mirror_fields(instance, **values):
             refresh = contextlib.nullcontext(locked)
         with refresh as locked:
             if locked is None:
+                return None
+            if expected and any(getattr(locked, name) != value for name, value in expected.items()):
                 return None
             for field_name, value in values.items():
                 setattr(locked, field_name, value)

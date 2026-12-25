@@ -176,7 +176,8 @@ def _device_management(user, device, action):
         return None
     if not user.has_perm(f"netbox_nso_plugin.{action}_nsodevicemanagement"):
         raise PermissionDenied
-    return get_object_or_404(_managements(user, action), pk=management_pk)
+    # The device too: a row that moved to another device between the two reads is not this device's row.
+    return get_object_or_404(_managements(user, action), pk=management_pk, device=device)
 
 
 def overlay_row(model, pk, user, action, *, base=None) -> AuthorizedTarget:

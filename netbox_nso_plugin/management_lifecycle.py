@@ -19,8 +19,12 @@ ONBOARD_EVIDENCE_FIELDS = ("onboard_status", "onboard_steps", "onboard_error")
 
 
 def save_management(instance, *, update_fields=None, force_insert=False):
-    """Save one management row with an exact precomputed mutation plan."""
-    update_fields = _prepare_source_fence(instance, update_fields)
+    """Save one management row with an exact precomputed mutation plan.
+
+    The database trigger ``nso_link_demand_guard`` sets the source fence and the link demand.
+    """
+    # A save of an instance with a primary key updates that row when it exists, so the trigger can fire.
+    may_update = instance.pk is not None and not force_insert
     if update_fields is None and instance.pk is not None and not instance._state.adding:
         update_fields = full_save_fields(instance)
     natural_key = ("device",) if instance.pk is None or instance._state.adding else ()
@@ -37,7 +41,19 @@ def save_management(instance, *, update_fields=None, force_insert=False):
     context = renderer_writes if plan.changes_content else renderer_mirror_writes
     with context(plan) as writer:
         writer.save(instance, update_fields=update_fields, force_insert=force_insert)
+        if may_update and _changes_a_link_input(instance, update_fields):
+            # Under the row lock of this UPDATE: the stored row, so the trigger's demand and its binding stay coherent.
+            instance.refresh_from_db()
     return instance
+
+
+def _changes_a_link_input(instance, update_fields) -> bool:
+    """Whether an update of *update_fields* can fire the demand trigger."""
+    from .link_runner import LINK_INPUT_FIELDS
+
+    if update_fields is None:
+        return True
+    return any(instance._meta.get_field(name).attname in LINK_INPUT_FIELDS for name in update_fields)
 
 
 def full_save_fields(instance) -> tuple[str, ...]:
@@ -50,33 +66,6 @@ def full_save_fields(instance) -> tuple[str, ...]:
             if not field.primary_key and field.name not in protected
         )
     )
-
-
-def _prepare_source_fence(instance, update_fields):
-    """Put a source-rekey fence in the frozen write that changes its source tuple."""
-    if instance.pk is None or instance._state.adding:
-        return update_fields
-    selected = None if update_fields is None else set(update_fields)
-    source_fields = {"nso_instance", "nso_instance_id", "nso_device_name"}
-    if selected is not None and not selected & source_fields:
-        return update_fields
-    previous = (
-        type(instance)
-        .objects.filter(pk=instance.pk)
-        .values_list("nso_instance_id", "nso_device_name", "source_rekey_pending")
-        .first()
-    )
-    if previous is None:
-        return update_fields
-    if selected is None and previous[2]:
-        instance.source_rekey_pending = True
-    if previous[:2] == (instance.nso_instance_id, instance.nso_device_name):
-        return update_fields
-    instance.source_rekey_pending = True
-    if selected is None:
-        selected = set(full_save_fields(instance))
-    selected.add("source_rekey_pending")
-    return tuple(sorted(selected))
 
 
 def delete_management(instance):
@@ -116,16 +105,15 @@ def delete_management_overlays(instance, *, origin, using):
 
 
 def _control_footprint(device_id):
-    """Freeze the management row and current address owners for one control POST.
+    """Return the footprint a link claim and the control audit lock: L4, L5, the device and its addresses.
 
-    Exactly what the payload is read from, and nothing else: the device intent lock and the
-    management row (L4/L5) order the pushes for this device, and the device plus its address
-    rows (L6) keep the five values one snapshot. The 18 delivery families are not read here
-    and must never be frozen across the adapter round trip.
+    The device plus its address rows (L6) keep the five control values one snapshot. The
+    delivery families are not read here and are never frozen across an adapter round trip.
     """
     from dcim.models import Device
+    from ipam.models import IPAddress
 
-    from .intent_state import MutationFootprint, SourceRow
+    from .intent_state import MutationFootprint, SourceRow, renderer_device_ids
 
     identity = (
         Device.objects.filter(pk=device_id).values_list("pk", "primary_ip4_id", "primary_ip6_id", "oob_ip_id").first()
@@ -133,8 +121,12 @@ def _control_footprint(device_id):
     if identity is None:
         return None
     address_ids = {value for value in identity[1:] if value is not None}
+    # Another device can render an address too, for example as the peer of its BGP session.
+    readers = {
+        reader for address in IPAddress.objects.filter(pk__in=address_ids) for reader in renderer_device_ids(address)
+    }
     return MutationFootprint(
-        device_ids=(device_id,),
+        device_ids=tuple(sorted({device_id, *readers})),
         source_rows=(
             SourceRow("dcim.device", device_id),
             *(SourceRow("ipam.ipaddress", address_id) for address_id in sorted(address_ids)),
@@ -142,9 +134,12 @@ def _control_footprint(device_id):
     )
 
 
-def _update_management_control(device_id: int, *, compare_adapter: bool, deadline: float | None = None) -> bool:
-    """Write adapter control fields while their owners stay locked."""
-    from . import adapter_client
+def reconcile_management_control(device_id: int, *, deadline: float | None = None) -> bool:
+    """Request a link when the adapter's control state differs from the row's (the audit compare).
+
+    The link is the only writer of the adapter's control state. Return True when this requested one.
+    """
+    from . import adapter_client, link_runner
     from .intent_state import mirror_transaction
     from .models import NSODeviceManagement
     from .onboarding import device_mgmt_addresses
@@ -162,19 +157,7 @@ def _update_management_control(device_id: int, *, compare_adapter: bool, deadlin
             .filter(device_id=device_id)
             .first()
         )
-        if management is None or management.adapter_device_id is None:
-            return False
-        locked_address_ids = {row.pk for row in footprint.source_rows if row.model_label == "ipam.ipaddress"}
-        current_address_ids = {
-            address_id
-            for address_id in (
-                management.device.primary_ip4_id,
-                management.device.primary_ip6_id,
-                management.device.oob_ip_id,
-            )
-            if address_id is not None
-        }
-        if not current_address_ids.issubset(locked_address_ids):
+        if management is None or not management.link_ready:
             return False
         primary_ip, oob_ip = device_mgmt_addresses(management.device)
         desired = adapter_client.AdapterControlState(
@@ -185,28 +168,18 @@ def _update_management_control(device_id: int, *, compare_adapter: bool, deadlin
             oob_ip=oob_ip,
         )
 
-        def update_control(_body):
-            if compare_adapter and adapter_client.get_control_state(management.adapter_device_id) == desired:
-                return False
-            adapter_client.set_control_state(management.adapter_device_id, desired)
-            return True
+        def compare(_body):
+            return adapter_client.get_control_state(management.adapter_device_id) == desired
 
         if deadline is None:
-            return update_control(None)
+            matches = compare(None)
+        else:
+            from .delivery import SendDeadlineExceeded, _under_deadline
 
-        from .delivery import SendDeadlineExceeded, _under_deadline
-
-        if deadline - time.monotonic() <= 0:
-            raise SendDeadlineExceeded("management reconciliation exhausted the audit budget")
-        # One abortable session bounds both reads and the write while this thread owns the locks.
-        return _under_deadline(update_control, deadline)(None)
-
-
-def reconcile_management_control(device_id: int, *, deadline: float | None = None) -> bool:
-    """Update divergent adapter control fields while their owners stay locked."""
-    return _update_management_control(device_id, compare_adapter=True, deadline=deadline)
-
-
-def push_management_control(device_id: int) -> bool:
-    """Push a control change while its authoritative owners stay locked."""
-    return _update_management_control(device_id, compare_adapter=False)
+            if deadline - time.monotonic() <= 0:
+                raise SendDeadlineExceeded("management reconciliation exhausted the audit budget")
+            matches = _under_deadline(compare, deadline)(None)
+        if matches:
+            return False
+        link_runner.request_link(management.pk)
+        return True

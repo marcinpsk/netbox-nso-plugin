@@ -233,6 +233,12 @@ _RAW_SQL_ALLOWLIST = (
     "jobs.py:lock_waits_until.reset:execute",
     "jobs.py:lock_waits_until.bounded:execute",
     "jobs.py:lock_waits_until.bounded:execute",
+    # The link claim reads the instance id under FOR SHARE; the rest is the DB clock and nso_link_seq.
+    "link_runner.py:_claim_locked:execute",
+    "link_runner.py:_db_clock:execute",
+    "link_runner.py:advance_link_seq:execute",
+    "link_runner.py:allocate_link_seq:execute",
+    "link_runner.py:issued_link_seq:execute",
     "native_authorization.py:_backstop:execute",
     "outbox.py:allocate_push_seq:execute",
     "outbox.py:_issued_push_seq:execute",
@@ -543,7 +549,7 @@ class TestOperatorScopeGuards(IntentPushResetMixin, TestCase):
         FakeAdapter.calls = []
         with patch("netbox_nso_plugin.adapter_client.requests.Session", FakeAdapter):
             self.assertRefused(write_then_read)
-            self.assertRefused(lambda: adapter_client.sync_notify(17181))
+            self.assertRefused(lambda: adapter_client.trigger_sync(17181))
         self.assertEqual(FakeAdapter.calls, [])
         self.first.refresh_from_db()
         self.assertEqual(self.first.description, "one")

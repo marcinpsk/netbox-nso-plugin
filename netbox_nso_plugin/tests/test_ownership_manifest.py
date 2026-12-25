@@ -294,21 +294,20 @@ class TestOwnershipManifestDurability(TestCase):
             [("interface", "retired"), ("vlan", "retired")],
         )
 
-    def test_bulk_device_deletion_offboards_the_adapter_device(self):
-
+    def test_bulk_device_deletion_retires_the_adapter_device(self):
         from dcim.models import Device
+
+        from netbox_nso_plugin.models import NSOLinkRetirement
 
         from ._outbox_case import make_managed
 
         device, management = make_managed("ownership-bulk-offboard", 16273)
+        device_id = device.pk
 
-        with (
-            patch("netbox_nso_plugin.adapter_client.delete_device") as delete_device,
-            self.captureOnCommitCallbacks(execute=True),
-        ):
-            Device.objects.filter(pk=device.pk).delete()
+        Device.objects.filter(pk=device.pk).delete()
 
-        delete_device.assert_called_once_with(management.adapter_device_id)
+        [retirement] = NSOLinkRetirement.objects.all()
+        self.assertEqual((retirement.management_key, retirement.netbox_device_id), (management.pk, device_id))
 
 
 class TestOwnershipManifestMaintenance(TestCase):

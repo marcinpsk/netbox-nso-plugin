@@ -18,6 +18,7 @@ from utilities.testing import APITestCase
 from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
 from ._adapter_http import make_response
+from ._link_case import mark_link_served
 from ._outbox_case import ReceiptAdapter, without_commit_drain
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
@@ -599,7 +600,7 @@ class TestProvisionCompleteEndpoint(APITestCase):
         with (
             patch("netbox_nso_plugin.reconcile.enqueue_provision_tombstone_sweep") as enqueue,
             patch("netbox_nso_plugin.onboarding.advance_provisioning") as advance,
-            patch("netbox_nso_plugin.adapter_client.delete_device") as offboard,
+            patch("netbox_nso_plugin.adapter_client.delete_provisioned_device") as offboard,
         ):
             response = self.client.post(self._url(), payload, format="json", **self.header)
         self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
@@ -716,8 +717,9 @@ class TestStaticRouteApplySettle(_CascadeFlushMixin, IntentPushResetMixin, Trans
 
         device = _make_device(tag)
         inst, _ = NSOInstance.objects.get_or_create(name=f"{tag}-inst", defaults={"adapter_instance_id": f"{tag}-inst"})
-        mgmt = NSODeviceManagement.objects.create(
-            device=device, nso_instance=inst, nso_device_name=tag, adapter_device_id=89
+        mgmt = mark_link_served(
+            NSODeviceManagement.objects.create(device=device, nso_instance=inst, nso_device_name=tag),
+            adapter_device_id=89,
         )
         route = StaticRoute.objects.create(prefix="198.18.99.0/24", next_hop="198.18.0.1", name="sr-settle", metric=1)
         # Assign through the suppressed writer footprint. The route is a qualifying native
@@ -776,8 +778,9 @@ class TestL2SapApplySettle(_CascadeFlushMixin, IntentPushResetMixin, Transaction
         inst, _ = NSOInstance.objects.get_or_create(
             name="sap-settle-inst", defaults={"adapter_instance_id": "sap-settle-inst"}
         )
-        mgmt = NSODeviceManagement.objects.create(
-            device=device, nso_instance=inst, nso_device_name="sap-settle", adapter_device_id=90
+        mgmt = mark_link_served(
+            NSODeviceManagement.objects.create(device=device, nso_instance=inst, nso_device_name="sap-settle"),
+            adapter_device_id=90,
         )
         row = acquire_overlay(
             NSOL2SapState,
@@ -815,8 +818,9 @@ class TestRoutePolicyApplySettle(_CascadeFlushMixin, IntentPushResetMixin, Trans
         inst, _ = NSOInstance.objects.get_or_create(
             name="rp-settle-inst", defaults={"adapter_instance_id": "rp-settle-inst"}
         )
-        mgmt = NSODeviceManagement.objects.create(
-            device=device, nso_instance=inst, nso_device_name="rp-settle", adapter_device_id=88
+        mgmt = mark_link_served(
+            NSODeviceManagement.objects.create(device=device, nso_instance=inst, nso_device_name="rp-settle"),
+            adapter_device_id=88,
         )
         from django.contrib.contenttypes.models import ContentType
         from netbox_routing.models import CommunityList
@@ -904,8 +908,9 @@ class TestSnmpApplyForcePush(_CascadeFlushMixin, IntentPushResetMixin, Transacti
             inst, _ = NSOInstance.objects.get_or_create(
                 name="snmp-apply-inst", defaults={"adapter_instance_id": "snmp-apply-inst"}
             )
-            mgmt = NSODeviceManagement.objects.create(
-                device=device, nso_instance=inst, nso_device_name="snmp-apply", adapter_device_id=91
+            mgmt = mark_link_served(
+                NSODeviceManagement.objects.create(device=device, nso_instance=inst, nso_device_name="snmp-apply"),
+                adapter_device_id=91,
             )
             acquire_overlay(
                 NSOSnmpHostState,
@@ -937,8 +942,9 @@ class TestApplyRollbackOnAdapterError(_CascadeFlushMixin, IntentPushResetMixin, 
         inst, _ = NSOInstance.objects.get_or_create(
             name="apply-rb-inst", defaults={"adapter_instance_id": "apply-rb-inst"}
         )
-        mgmt = NSODeviceManagement.objects.create(
-            device=device, nso_instance=inst, nso_device_name="apply-rb", adapter_device_id=99
+        mgmt = mark_link_served(
+            NSODeviceManagement.objects.create(device=device, nso_instance=inst, nso_device_name="apply-rb"),
+            adapter_device_id=99,
         )
         from django.contrib.contenttypes.models import ContentType
         from netbox_routing.models import CommunityList
