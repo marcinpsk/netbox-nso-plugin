@@ -701,10 +701,13 @@ def link_after_commit(sender, instance, created, update_fields=None, **kwargs):
 
 
 _DEVICE_ADDRESS_FIELDS = ("primary_ip4_id", "primary_ip6_id", "oob_ip_id")
+_DEVICE_ADDRESS_NAMES = frozenset(
+    {*_DEVICE_ADDRESS_FIELDS, *(name.removesuffix("_id") for name in _DEVICE_ADDRESS_FIELDS)}
+)
 
 
 @receiver(pre_save, sender="dcim.Device")
-def _remember_device_addresses(sender, instance, **kwargs):
+def _remember_device_addresses(sender, instance, update_fields=None, **kwargs):
     """Keep the stored management addresses of a managed device, for the link demand check below.
 
     A changed address locks the management row before the device UPDATE, as a link claim orders them.
@@ -717,7 +720,8 @@ def _remember_device_addresses(sender, instance, **kwargs):
 
     instance._nso_stored_addresses = None
     instance._nso_row_locked = False
-    if instance.pk is None:
+    # A partial save that names no address field writes none, whatever the instance holds.
+    if instance.pk is None or (update_fields is not None and not set(update_fields) & _DEVICE_ADDRESS_NAMES):
         return
     stored = sender.objects.filter(pk=instance.pk).values_list(*_DEVICE_ADDRESS_FIELDS).first()
     instance._nso_stored_addresses = stored

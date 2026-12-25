@@ -1077,6 +1077,20 @@ class TestAddressDemand(_PassCase):
         current = NSODeviceManagement.objects.get(pk=row.pk)
         self.assertEqual((current.link_served, current.link_requested), (requested, requested + 1))
 
+    def test_a_partial_save_without_an_address_field_raises_no_demand(self):
+        """A save that names only other fields writes no address, also when the instance holds a stale one."""
+        from ipam.models import IPAddress
+
+        device = make_device("addr-part", address="192.0.2.140/32")
+        row = manage(device, instance=self.instance, name="addr-part-node")
+        run_link(row.pk, deadline=deadline())
+        requested = NSODeviceManagement.objects.get(pk=row.pk).link_requested
+        device.primary_ip4 = IPAddress.objects.create(address="192.0.2.141/32")
+        device.name = "lk-addr-part-renamed"
+        with transaction.atomic():
+            device.save(update_fields=["name"])
+        self.assertEqual(NSODeviceManagement.objects.get(pk=row.pk).link_requested, requested)
+
     def test_an_address_deleted_after_the_footprint_read_does_not_stop_the_tick(self):
         """The claim reads the footprint again when an address it read is deleted before its lock."""
         from dcim.models import Device
