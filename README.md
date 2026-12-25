@@ -191,7 +191,9 @@ Local HTTP-double tests do not establish live NSO acceptance.
 
 The adapter link job installs as a paired cutover of the plugin and the adapter. Its migration
 makes every management row owe its link. While the gate is quiesced, the ordinary link runner
-waits, and the drain, Apply and store preparation wait for the link. Use this order:
+waits, and the drain, Apply and store preparation wait for the link. Before you start, let every
+open provision attempt end on the old code. The new code cannot resend a provision attempt that the
+old code opened, because that attempt has no link sequence. Use this order:
 
 1. On the old code, run `nso_intent_deployment_gate --prepare`. Stop the adapter admissions as above.
 2. Install the plugin and the adapter code together, and run the plugin migrations.
