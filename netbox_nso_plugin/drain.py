@@ -2090,6 +2090,7 @@ def _ordered_candidates(limit, lock_skipped) -> list[tuple[int, str]]:
         .filter(Q(claimed_at__isnull=True) | Q(claimed_at__lte=fresh))
         .order_by(F("attempted_at").asc(nulls_first=True), "device_id", "scope")
         .distinct()
+        .values("device_id", "scope", "attempted_at")
     )
     states = (
         NSOIntentOutboxState.objects.filter(device__nso_management__adapter_device_id__isnull=False)
@@ -2099,7 +2100,8 @@ def _ordered_candidates(limit, lock_skipped) -> list[tuple[int, str]]:
         .values("device_id", "scope", attempted_at=F("last_drain_attempted_at"))
     )
     by_key = {}
-    for row in [*entries[:fetch], *states[:fetch]]:
+    # One statement, so that a claim abandoned during the read is seen as a claim or as its entries.
+    for row in entries[:fetch].union(states[:fetch], all=True).order_by():
         key = (row["device_id"], row["scope"])
         attempted, skipped = row["attempted_at"], (lock_skipped or {}).get(key)
         by_key[key] = skipped if skipped is not None and (attempted is None or skipped > attempted) else attempted

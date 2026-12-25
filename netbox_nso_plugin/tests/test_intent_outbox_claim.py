@@ -1014,8 +1014,8 @@ class TestARepairCommittedBeforeTheSnapshotIsClaimedAtItsOwnRevision(_ClaimCase)
         assert entries(self.device, "vlan", unconsumed=True) == [], "the repair contribution folded into the claim"
 
 
-class TestPendingScopesSeesAClaimAbandonedDuringTheRead(_ClaimCase):
-    """The web link's outbox kick reads entries and claims together, so an abandon cannot hide a scope."""
+class TestPendingWorkReadsSeeAClaimAbandonedDuringTheRead(_ClaimCase):
+    """The outbox kick and the periodic drain read entries and claims together, so an abandon cannot hide a key."""
 
     tag = "pendscope"
     adapter_device_id = 7521
@@ -1045,3 +1045,29 @@ class TestPendingScopesSeesAClaimAbandonedDuringTheRead(_ClaimCase):
 
         assert abandoned == [drain.ABANDONED]
         assert scopes == ["vlan"], "the scope was pending throughout, as a claim and then as entries"
+
+    def test_an_expired_claim_abandoned_after_the_entry_read_stays_a_drain_candidate(self):
+        """The periodic drain reads its candidate entries and claims in one statement too."""
+        from django.db import connection
+
+        from netbox_nso_plugin import drain
+
+        from ._outbox_case import in_thread
+
+        own_vlan(self.mgmt, 876, self.tag)
+        claimed = drain.claim(self.device.pk, "vlan")
+        assert claimed is not None
+        assert expire_claim(self.device, "vlan")
+        abandoned = []
+
+        def abandon_after_the_entry_read(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            if not abandoned and "nsointentoutboxentry" in sql:
+                in_thread(lambda: abandoned.append(drain.abandon(claimed)))
+            return result
+
+        with connection.execute_wrapper(abandon_after_the_entry_read):
+            candidates = drain.drain_candidates()
+
+        assert abandoned == [drain.ABANDONED]
+        assert (self.device.pk, "vlan") in candidates, "the key was pending throughout, as a claim and then as entries"
