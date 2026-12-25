@@ -16,8 +16,6 @@ from .renderer_writer import (
 )
 
 ONBOARD_EVIDENCE_FIELDS = ("onboard_status", "onboard_steps", "onboard_error")
-#: The columns that the ``nso_link_demand_guard`` trigger writes when an update changes a link input.
-DEMAND_TRIGGER_FIELDS = ("source_rekey_pending", "link_requested", "link_retry_at")
 
 
 def save_management(instance, *, update_fields=None, force_insert=False):
@@ -42,8 +40,8 @@ def save_management(instance, *, update_fields=None, force_insert=False):
     with context(plan) as writer:
         writer.save(instance, update_fields=update_fields, force_insert=force_insert)
         if not natural_key and not force_insert and _changes_a_link_input(instance, update_fields):
-            # Under the row lock of this UPDATE: the caller gets the demand that the trigger stored.
-            instance.refresh_from_db(fields=DEMAND_TRIGGER_FIELDS)
+            # Under the row lock of this UPDATE: the trigger's demand, with the link state it is compared to.
+            instance.refresh_from_db(fields=type(instance)._STALE_SAVE_PROTECTED_FIELDS)
     return instance
 
 

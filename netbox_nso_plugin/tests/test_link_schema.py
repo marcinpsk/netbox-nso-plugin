@@ -9,6 +9,7 @@ import uuid
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, connection, transaction
+from django.db.models import F
 from django.test import TestCase
 
 from netbox_nso_plugin.link_runner import LINK_INPUT_FIELDS, SOURCE_INPUT_FIELDS
@@ -91,10 +92,10 @@ class TestDemandTrigger(TestCase):
 
     def test_a_saved_row_reports_the_demand_that_its_save_raised(self):
         """The saved instance holds the columns that the trigger wrote, so ``link_ready`` agrees with the row."""
-        from netbox_nso_plugin.management_lifecycle import DEMAND_TRIGGER_FIELDS
-
-        fence_and_demand = _trigger_source("nso_link_demand_guard").split("IF NEW.link_requested <", 1)[0]
-        self.assertEqual(set(re.findall(r"NEW\.([a-z_]+) :=", fence_and_demand)), set(DEMAND_TRIGGER_FIELDS))
+        protected = NSODeviceManagement._STALE_SAVE_PROTECTED_FIELDS
+        written = set(re.findall(r"NEW\.([a-z_]+) :=", _trigger_source("nso_link_demand_guard")))
+        self.assertEqual(written, {"source_rekey_pending", "link_requested", "link_retry_at"})
+        self.assertLessEqual(written, set(protected))
         for update_fields in (["nso_device_name"], None):
             with self.subTest(update_fields=update_fields):
                 rows = NSODeviceManagement.objects.filter(pk=self.row.pk)
@@ -104,12 +105,28 @@ class TestDemandTrigger(TestCase):
                 row.save(update_fields=update_fields)
                 stored = NSODeviceManagement.objects.get(pk=self.row.pk)
                 self.assertEqual(
-                    [getattr(row, field) for field in DEMAND_TRIGGER_FIELDS],
-                    [getattr(stored, field) for field in DEMAND_TRIGGER_FIELDS],
+                    [getattr(row, field) for field in protected], [getattr(stored, field) for field in protected]
                 )
                 self.assertTrue(row.source_rekey_pending)
                 self.assertIsNone(row.link_retry_at)
                 self.assertFalse(row.link_ready)
+
+    def test_a_stale_instance_saved_after_a_newer_link_reports_that_link(self):
+        """The reload after a save takes the link state together with the demand, never one counter alone."""
+        stale = NSODeviceManagement.objects.get(pk=self.row.pk)
+        self.assertTrue(stale.link_ready)
+        rows = NSODeviceManagement.objects.filter(pk=self.row.pk)
+        # Another worker requests and serves the next link under its claim.
+        rows.update(link_claim_token="other-worker", link_requested=F("link_requested") + 1)
+        rows.update(link_served=F("link_requested"))
+        rows.update(link_claim_token="")
+        stored = rows.get()
+        self.assertTrue(stored.link_ready)
+
+        stale.save()
+
+        self.assertEqual((stale.link_requested, stale.link_served), (stored.link_requested, stored.link_served))
+        self.assertTrue(stale.link_ready)
 
     def test_managed_attributes_reads_only_link_inputs(self):
         self.assertLessEqual({"manage_description", "manage_enabled"}, set(LINK_INPUT_FIELDS))
