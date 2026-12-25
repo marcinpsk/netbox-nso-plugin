@@ -1049,7 +1049,7 @@ def drain_link_requests(snapshot: tuple, *, deadline: float, rotation: dict) -> 
                 result.orphaned = _write_orphan_retirements(devices_by_owner, deadline=deadline)
     budget = RetirementBudget()
     if in_time():
-        result.retired = _run_due_retirements(deadline, budget)
+        result.retired = _run_due_retirements(deadline, budget, rotation)
     if in_time():
         result.linked = _run_owed_links(deadline, rotation, budget)
     return result
@@ -1091,8 +1091,12 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float, rotatio
     return requested
 
 
-def _run_due_retirements(deadline: float, budget: RetirementBudget) -> int:
-    """Run the head retirement of each row and every orphan retirement, least recently attempted first."""
+def _run_due_retirements(deadline: float, budget: RetirementBudget, rotation: dict) -> int:
+    """Run the head retirement of each row and every orphan retirement, least recently attempted first.
+
+    A retirement whose lock wait timed out moves behind the others in the next pass
+    (``rotation["retirement_skipped"]``).
+    """
     from .jobs import skipped_on_lock_timeout
     from .models import NSOLinkRetirement
 
@@ -1108,13 +1112,27 @@ def _run_due_retirements(deadline: float, budget: RetirementBudget) -> int:
         if not (retirement.claim_token and retirement.claimed_at is not None and retirement.claimed_at > stale_lease)
         and not (retirement.retry_at is not None and retirement.retry_at > now)
     ]
-    due.sort(key=lambda retirement: (retirement.attempted_at or _NEVER, retirement.link_seq))
+    skipped = {
+        int(pk): datetime.datetime.fromisoformat(at) for pk, at in rotation.get("retirement_skipped", {}).items()
+    }
+    due.sort(
+        key=lambda retirement: (
+            max(retirement.attempted_at or _NEVER, skipped.get(retirement.pk, _NEVER)),
+            retirement.link_seq,
+        )
+    )
     completed = 0
     for retirement in due:
         if budget.left <= 0 or time.monotonic() >= deadline:
             break
+        finished = False
         with skipped_on_lock_timeout(f"Link pass skipped retirement {retirement.pk}"):
             completed += int(run_retirement(retirement.pk, deadline=deadline, budget=budget).complete)
+            finished = True
+        if not finished:
+            skipped[retirement.pk] = now
+    current = {retirement.pk for retirement in heads.values()}
+    rotation["retirement_skipped"] = {str(pk): at.isoformat() for pk, at in skipped.items() if pk in current}
     return completed
 
 

@@ -9,8 +9,10 @@ so it commits between the claim and the record exactly as a concurrent operator 
 
 from __future__ import annotations
 
+import threading
 import time
 
+from django.db import connection, transaction
 from django.test import TransactionTestCase
 
 from netbox_nso_plugin import link_runner
@@ -202,6 +204,46 @@ class TestManagementRetirement(_LinkPassCase):
                 self.assertEqual((current.claim_token, current.claimed_at), ("", None))
                 self.assertIsNotNone(current.retry_at)
                 self.assertNotEqual(current.last_error, "")
+
+    def test_a_locked_retirement_moves_behind_the_others_in_the_next_pass(self):
+        """A retirement whose lock wait timed out does not hold the first place of the next pass."""
+        from netbox_nso_plugin.jobs import lock_waits_until
+
+        second = manage(self.other, instance=self.instance, name="ret-node-2")
+        run_link(second.pk, deadline=deadline())
+        NSODeviceManagement.objects.get(pk=self.row.pk).delete()
+        NSODeviceManagement.objects.get(pk=second.pk).delete()
+        head, other = NSOLinkRetirement.objects.order_by("link_seq")
+        self.assertEqual(other.netbox_device_id, self.other.pk)
+        locked, release = threading.Event(), threading.Event()
+
+        def hold():
+            try:
+                with transaction.atomic():
+                    list(NSOLinkRetirement.objects.select_for_update().filter(pk=head.pk))
+                    locked.set()
+                    release.wait(15)
+            finally:
+                connection.close()
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.addCleanup(holder.join, 20)
+        self.addCleanup(release.set)
+        self.assertTrue(locked.wait(10))
+        rotation = {}
+
+        def one_pass():
+            pass_deadline = time.monotonic() + 1
+            with self.assertLogs("netbox_nso_plugin.jobs", "WARNING"), lock_waits_until(pass_deadline):
+                link_runner.drain_link_requests(([], None, None), deadline=pass_deadline, rotation=rotation)
+
+        one_pass()
+        self.assertEqual(len(self.adapter.owned(self.other.pk)), 1, "the locked retirement was first")
+        self.assertEqual(list(rotation["retirement_skipped"]), [str(head.pk)])
+        one_pass()
+        self.assertEqual(self.adapter.owned(self.other.pk), [], "the other retirement ran first")
+        self.assertEqual(list(NSOLinkRetirement.objects.values_list("pk", flat=True)), [head.pk])
 
 
 class TestOrphanPass(_LinkPassCase):
