@@ -146,6 +146,25 @@ class TestDemandTrigger(TestCase):
             (stored.onboard_status, stored.link_owed, stored.link_ready),
         )
 
+    def test_a_stale_instance_saved_by_name_after_a_rebind_reports_the_stored_binding(self):
+        """A named save of a stale instance returns the stored row, never its old source with the new link records."""
+        rows = NSODeviceManagement.objects.filter(pk=self.row.pk)
+        stale = rows.get()
+        # Another worker renames the NSO source and relinks the row under its claim.
+        rows.update(nso_device_name="renamed-elsewhere")
+        rows.update(link_claim_token="other-worker")
+        rows.update(link_served=F("link_requested"), adapter_device_id=8, source_rekey_pending=False)
+        rows.update(link_claim_token="")
+
+        stale.auto_apply = not stale.auto_apply
+        stale.save(update_fields=["auto_apply"])
+
+        stored = rows.get()
+        self.assertEqual(
+            (stale.nso_device_name, stale.adapter_device_id, stale.link_owed, stale.link_ready),
+            (stored.nso_device_name, stored.adapter_device_id, stored.link_owed, stored.link_ready),
+        )
+
     def test_managed_attributes_reads_only_link_inputs(self):
         self.assertLessEqual({"manage_description", "manage_enabled"}, set(LINK_INPUT_FIELDS))
 

@@ -40,8 +40,8 @@ def save_management(instance, *, update_fields=None, force_insert=False):
     with context(plan) as writer:
         writer.save(instance, update_fields=update_fields, force_insert=force_insert)
         if not natural_key and not force_insert and _changes_a_link_input(instance, update_fields):
-            # Under the row lock of this UPDATE: the trigger's demand, with every column the link predicates read.
-            instance.refresh_from_db(fields=(*type(instance)._STALE_SAVE_PROTECTED_FIELDS, "onboard_status"))
+            # Under the row lock of this UPDATE: the stored row, so the trigger's demand and its binding stay coherent.
+            instance.refresh_from_db()
     return instance
 
 
