@@ -613,6 +613,25 @@ class TestLinkDisplay(_ViewCase):
         with patch("netbox_nso_plugin.adapter_client.get_device_read_state", side_effect=moved_meanwhile):
             self.assert_tab_shows_its_own_device(self.tab())
 
+    def test_a_row_moved_between_the_tab_lookups_does_not_reach_the_tab(self):
+        """The tab's management lookup reads the row by key and device, so a row moved after the first read is not shown."""
+        move = self.mover()
+        moved = []
+        table = NSODeviceManagement._meta.db_table
+
+        def move_after_the_key_read(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            if not moved and sql.startswith(f'SELECT "{table}"."id" AS "pk" FROM "{table}"') and " LIMIT 1" in sql:
+                moved.append(True)
+                move()
+            return result
+
+        with connection.execute_wrapper(move_after_the_key_read):
+            response = self.tab()
+
+        self.assertEqual(moved, [True])
+        self.assertEqual(response.status_code, 404)
+
     def test_the_tab_does_not_mirror_an_unowned_same_name_device(self):
         """F16: an adapter device with the row's id and NSO name but no NetBox owner does not serve the row."""
         adapter_device_id = self.adapter.add_device(
