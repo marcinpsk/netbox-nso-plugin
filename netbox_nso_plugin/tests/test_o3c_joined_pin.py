@@ -45,7 +45,7 @@ def _adapter_commit_from_workflow() -> str:
     return match.group(1)
 
 
-_ADAPTER_RUNTIME_DIGEST = "4a1f70614dea7738a5780f6ed4d4e51538e4add8ccf6422aae9a33d0a8af8580"
+_ADAPTER_RUNTIME_DIGEST = "5f5cbeebf056560372f88dfef6b03539e479e33b630f061257c337cc8c9d3e45"
 _ADAPTER_ROOT = Path(
     os.environ.get("NSO_JOINED_ADAPTER_ROOT", Path(__file__).resolve().parents[2].parent / ".o3c-adapter")
 )
