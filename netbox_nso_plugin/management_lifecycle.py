@@ -23,6 +23,8 @@ def save_management(instance, *, update_fields=None, force_insert=False):
 
     The database trigger ``nso_link_demand_guard`` sets the source fence and the link demand.
     """
+    # A save of an instance with a primary key updates that row when it exists, so the trigger can fire.
+    may_update = instance.pk is not None and not force_insert
     if update_fields is None and instance.pk is not None and not instance._state.adding:
         update_fields = full_save_fields(instance)
     natural_key = ("device",) if instance.pk is None or instance._state.adding else ()
@@ -39,9 +41,7 @@ def save_management(instance, *, update_fields=None, force_insert=False):
     context = renderer_writes if plan.changes_content else renderer_mirror_writes
     with context(plan) as writer:
         writer.save(instance, update_fields=update_fields, force_insert=force_insert)
-        # Named fields force an UPDATE, also for an instance built with an existing primary key.
-        updated = update_fields is not None or not natural_key
-        if updated and not force_insert and _changes_a_link_input(instance, update_fields):
+        if may_update and _changes_a_link_input(instance, update_fields):
             # Under the row lock of this UPDATE: the stored row, so the trigger's demand and its binding stay coherent.
             instance.refresh_from_db()
     return instance
