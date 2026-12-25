@@ -292,14 +292,22 @@ def request_link(management_pk: int) -> int | None:
 
 
 def request_link_formed_under(device_id: int, adapter_device_id: int, control_seq: int) -> bool:
-    """Request a link for a device's row while it holds the binding and control state a refused delivery had."""
+    """Request a link for a device's served row while it holds the binding and control state a refused delivery had.
+
+    Owed work or a claim already brings a link, and a refused link keeps its backoff.
+    """
     from .models import NSODeviceManagement
 
     # One conditional UPDATE: a link that records another binding or control state first makes it match nothing.
     return bool(
         NSODeviceManagement.objects.filter(
-            device_id=device_id, adapter_device_id=adapter_device_id, link_control_seq=control_seq
-        ).update(link_requested=F("link_requested") + 1, link_retry_at=None)
+            device_id=device_id,
+            adapter_device_id=adapter_device_id,
+            link_control_seq=control_seq,
+            onboard_status="",
+            link_claim_token="",
+            link_served=F("link_requested"),
+        ).update(link_requested=F("link_requested") + 1)
     )
 
 

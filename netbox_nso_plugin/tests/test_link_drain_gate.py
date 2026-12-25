@@ -346,3 +346,29 @@ class TestControlSequence(_GateCase):
             [int(put["headers"]["X-Link-Control-Seq"]) for put in _vlan_puts(self.adapter)],
             [row.link_control_seq, newer],
         )
+
+    def test_a_refusal_read_after_a_refused_link_keeps_its_backoff(self):
+        """Newer demand and a refused link meet the refusal: the row stays owed and keeps the link's backoff."""
+        import datetime
+
+        row = self.link()
+        own_vlan(self.row, 25, "backoff-refusal")
+        device = self.adapter.devices[row.adapter_device_id]
+        device["control_link_seq"] = row.link_control_seq + 1000
+        backoff = datetime.datetime(2999, 1, 1, tzinfo=datetime.UTC)
+        dispatch = self.adapter._dispatch
+        refused = []
+
+        def a_refused_link_before_the_refusal_is_read(method, path, body, headers, record):
+            response = dispatch(method, path, body, headers, record)
+            if response.status_code == 409 and not refused:
+                # An edit raises demand, and its link is refused into a backoff with the same control state.
+                refused.append(link_runner.request_link(row.pk))
+                NSODeviceManagement.objects.filter(pk=row.pk).update(link_retry_at=backoff)
+            return response
+
+        with patch.object(self.adapter, "_dispatch", side_effect=a_refused_link_before_the_refusal_is_read):
+            self.drain()
+
+        current = NSODeviceManagement.objects.get(pk=row.pk)
+        self.assertEqual((current.link_requested, current.link_retry_at), (refused[0], backoff))
