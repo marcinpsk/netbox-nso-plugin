@@ -798,7 +798,7 @@ class TestAddressDemand(_PassCase):
         self.assertEqual(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"], "192.0.2.51")
 
     def test_an_address_save_locks_the_row_before_the_device_as_a_link_claim_does(self):
-        """An address save in a transaction takes L4 and the row before its device UPDATE, so a claim cannot deadlock it."""
+        """An address save in a transaction locks the row before its device UPDATE, so a claim cannot deadlock it."""
         from dcim.models import Device
         from django.db import close_old_connections
         from ipam.models import IPAddress
