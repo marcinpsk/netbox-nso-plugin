@@ -273,6 +273,45 @@ class TestPairedCutoverLinksUnderTheGate(_CutoverCase):
         self.assert_bound(second)
         self.assertIn("Every owed adapter link is served", output)
 
+    def test_a_locked_row_ends_its_attempt_at_the_attempt_budget_and_the_run_goes_on(self):
+        """A row lock held by another operation bounds the --link attempt, as in Retry; the command names the row."""
+        import threading
+
+        from django.db import close_old_connections, connection, transaction
+
+        first, second = self.rows
+        locked, release = threading.Event(), threading.Event()
+
+        def hold_the_row():
+            close_old_connections()
+            try:
+                with transaction.atomic():
+                    list(NSODeviceManagement.objects.select_for_update(of=("self",)).filter(pk=first.pk))
+                    locked.set()
+                    release.wait(30)
+            finally:
+                locked.set()
+                connection.close()
+
+        holder = threading.Thread(target=hold_the_row)
+        holder.start()
+        try:
+            self.assertTrue(locked.wait(30), "the holder never locked the row")
+            started = time.monotonic()
+            with (
+                patch.object(link_runner, "LINK_ATTEMPT_BUDGET_SECONDS", 1),
+                self.assertRaisesRegex(CommandError, rf"Devices \[{first.device_id}\] still owe"),
+            ):
+                _gate(link=True)
+            elapsed = time.monotonic() - started
+        finally:
+            release.set()
+            holder.join(60)
+        self.assertLess(elapsed, 10, "the attempt waited for the row lock past its budget")
+        self.assert_owed(first)
+        self.assert_bound(second)
+        self.assert_paired_gate_holds()
+
     def test_link_on_a_plain_gate_is_refused(self):
         """F1: --link is a paired-activation maintenance action; a plain gate refuses it and sends nothing."""
         NSOIntentDeploymentControl.objects.filter(pk=1).update(paired_activation=False)

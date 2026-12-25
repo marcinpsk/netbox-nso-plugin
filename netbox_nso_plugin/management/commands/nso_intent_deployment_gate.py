@@ -565,11 +565,21 @@ class Command(BaseCommand):
 
 def _run_owed_link(management_pk):
     """Run one link attempt for a row in a maintenance window, as an explicit operator retry."""
-    from netbox_nso_plugin import link_runner
+    from django.db import OperationalError
 
-    # Like Retry: the request also clears a refusal backoff, so a rerun after a fix runs at once.
-    link_runner.request_link(management_pk)
-    return link_runner.run_link(management_pk, deadline=time.monotonic() + link_runner.LINK_ATTEMPT_BUDGET_SECONDS)
+    from netbox_nso_plugin import link_runner
+    from netbox_nso_plugin.jobs import lock_wait_timed_out, lock_waits_until
+
+    deadline = time.monotonic() + link_runner.LINK_ATTEMPT_BUDGET_SECONDS
+    try:
+        # Like Retry: the attempt budget bounds the lock waits, and the request clears a refusal backoff.
+        with lock_waits_until(deadline):
+            link_runner.request_link(management_pk)
+            return link_runner.run_link(management_pk, deadline=deadline)
+    except OperationalError as exc:
+        if not lock_wait_timed_out(exc):
+            raise
+        return link_runner.LinkRun(link_runner.LinkResult.BUSY, False, "another operation holds its row lock")
 
 
 def _unready_reason(row) -> str:
