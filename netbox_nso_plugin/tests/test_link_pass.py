@@ -847,6 +847,52 @@ class TestAddressDemand(_PassCase):
             raise outcome["error"]
         self.assertEqual(NSODeviceManagement.objects.get(pk=row.pk).link_requested, requested + 1)
 
+    def test_two_address_saves_in_one_transaction_take_no_device_intent_lock(self):
+        """Saves of a higher then a lower device id meet a footprint that takes the device locks in id order."""
+        from dcim.models import Device
+        from django.db import close_old_connections
+        from ipam.models import IPAddress
+
+        from netbox_nso_plugin.apply_state import lock_device_intent_transaction
+
+        lower, higher = (make_device("addr-two", index, address=f"192.0.2.{80 + index}/32") for index in (1, 2))
+        rows = [manage(device, instance=self.instance, name=f"addr-two-{device.pk}") for device in (lower, higher)]
+        for row in rows:
+            run_link(row.pk, deadline=deadline())
+        addresses = {
+            device.pk: IPAddress.objects.create(address=f"192.0.2.{90 + device.pk % 100}/32")
+            for device in (lower, higher)
+        }
+        requested = {row.pk: NSODeviceManagement.objects.get(pk=row.pk).link_requested for row in rows}
+        outcome = {}
+
+        def save_both():
+            close_old_connections()
+            try:
+                with transaction.atomic():
+                    for device in (higher, lower):
+                        saved = Device.objects.get(pk=device.pk)
+                        saved.primary_ip4 = addresses[device.pk]
+                        saved.save()
+            except BaseException as exc:  # noqa: BLE001 (re-raised on the test thread)
+                outcome["error"] = exc
+            finally:
+                connection.close()
+
+        worker = threading.Thread(target=save_both)
+        with transaction.atomic():
+            # A footprint that names both devices takes their device intent locks in id order.
+            lock_device_intent_transaction(lower.pk)
+            worker.start()
+            worker.join(5)
+            lock_device_intent_transaction(higher.pk)
+        worker.join(60)
+        self.assertFalse(worker.is_alive(), "the address saves never finished")
+        if "error" in outcome:
+            raise outcome["error"]
+        for row in rows:
+            self.assertEqual(NSODeviceManagement.objects.get(pk=row.pk).link_requested, requested[row.pk] + 1)
+
     def test_an_address_deleted_after_the_footprint_read_does_not_stop_the_tick(self):
         """The claim reads the footprint again when an address it read is deleted before its lock."""
         from dcim.models import Device
