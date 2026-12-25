@@ -613,8 +613,11 @@ class TestTheTickDrainsTheTail(_DrainCase):
             for query in queries
             if "NSOINTENTOUTBOXENTRY" in query["sql"].upper() or "NSOINTENTOUTBOXSTATE" in query["sql"].upper()
         ]
-        assert candidate_queries
-        assert all("LIMIT 1" in query for query in candidate_queries), candidate_queries
+        # One statement; each branch of its UNION ALL carries the limit, not only the correlated subqueries.
+        [statement] = candidate_queries
+        branches = statement.split(" UNION ALL ")
+        assert len(branches) == 2, statement
+        assert all(branch.rstrip().endswith("LIMIT 1)") for branch in branches), statement
 
 
 class TestOutOfOrderCommitVisibility(_DrainCase):
