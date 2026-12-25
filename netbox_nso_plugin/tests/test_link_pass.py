@@ -884,7 +884,8 @@ class TestAddressDemand(_PassCase):
             # A footprint that names both devices takes their device intent locks in id order.
             lock_device_intent_transaction(lower.pk)
             worker.start()
-            worker.join(5)
+            worker.join(30)
+            self.assertFalse(worker.is_alive(), "the address saves waited for a device intent lock")
             lock_device_intent_transaction(higher.pk)
         worker.join(60)
         self.assertFalse(worker.is_alive(), "the address saves never finished")
@@ -892,6 +893,66 @@ class TestAddressDemand(_PassCase):
             raise outcome["error"]
         for row in rows:
             self.assertEqual(NSODeviceManagement.objects.get(pk=row.pk).link_requested, requested[row.pk] + 1)
+
+    def test_a_row_created_after_the_save_locked_none_is_left_to_its_first_link(self):
+        """A row committed between the save's row lock and its demand write: the save does not wait for it."""
+        from dcim.models import Device
+        from django.db import close_old_connections
+        from django.db.models.signals import pre_save
+        from ipam.models import IPAddress
+
+        device = make_device("addr-new", address="192.0.2.100/32")
+        address = IPAddress.objects.create(address="192.0.2.101/32")
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_backend_pid()")
+            saver = cursor.fetchone()[0]
+        created, saved, outcome = threading.Event(), threading.Event(), {}
+
+        def onboard_then_claim():
+            close_old_connections()
+            try:
+                outcome["pk"] = manage(device, instance=self.instance, name="addr-new-node").pk
+                with transaction.atomic():
+                    # The new row's link claim: the management row, then the device row.
+                    list(NSODeviceManagement.objects.select_for_update(of=("self",)).filter(pk=outcome["pk"]))
+                    created.set()
+                    limit = time.monotonic() + 30
+                    while not saved.is_set() and time.monotonic() < limit:
+                        with connection.cursor() as cursor:
+                            cursor.execute(
+                                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = %s AND NOT granted)", [saver]
+                            )
+                            if cursor.fetchone()[0]:
+                                break
+                        time.sleep(0.01)
+                    list(Device.objects.select_for_update(of=("self",)).filter(pk=device.pk))
+            except BaseException as exc:  # noqa: BLE001 (re-raised on the test thread)
+                outcome["error"] = exc
+            finally:
+                created.set()
+                connection.close()
+
+        worker = threading.Thread(target=onboard_then_claim)
+
+        def onboard_during_the_save(sender, instance, **kwargs):
+            if not worker.is_alive() and "pk" not in outcome:
+                worker.start()
+                self.assertTrue(created.wait(30), "the onboarding never committed")
+
+        pre_save.connect(onboard_during_the_save, sender=Device, dispatch_uid="test_onboard_during_the_save")
+        try:
+            with transaction.atomic():
+                saving = Device.objects.get(pk=device.pk)
+                saving.primary_ip4 = address
+                saving.save()
+        finally:
+            saved.set()
+            pre_save.disconnect(sender=Device, dispatch_uid="test_onboard_during_the_save")
+        worker.join(60)
+        self.assertFalse(worker.is_alive(), "the claim never finished")
+        if "error" in outcome:
+            raise outcome["error"]
+        self.assertTrue(NSODeviceManagement.objects.get(pk=outcome["pk"]).link_owed)
 
     def test_an_address_deleted_after_the_footprint_read_does_not_stop_the_tick(self):
         """The claim reads the footprint again when an address it read is deleted before its lock."""

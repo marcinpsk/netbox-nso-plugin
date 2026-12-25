@@ -701,6 +701,8 @@ def link_after_commit(sender, instance, created, update_fields=None, **kwargs):
 
 
 _DEVICE_ADDRESS_FIELDS = ("primary_ip4_id", "primary_ip6_id", "oob_ip_id")
+#: A device save that did not lock its management row before the UPDATE.
+_UNLOCKED = object()
 
 
 @receiver(pre_save, sender="dcim.Device")
@@ -716,6 +718,7 @@ def _remember_device_addresses(sender, instance, **kwargs):
     from .models import NSODeviceManagement
 
     instance._nso_stored_addresses = None
+    instance._nso_locked_management = _UNLOCKED
     if instance.pk is None:
         return
     stored = sender.objects.filter(pk=instance.pk).values_list(*_DEVICE_ADDRESS_FIELDS).first()
@@ -723,8 +726,13 @@ def _remember_device_addresses(sender, instance, **kwargs):
     changed = stored is not None and stored != tuple(getattr(instance, name) for name in _DEVICE_ADDRESS_FIELDS)
     # An intent permit already holds the row; an autocommit save holds no lock across the demand write.
     if changed and connection.in_atomic_block and _ACTIVE_PERMIT.get() is None:
-        # of=self and no default ordering: ordering by the device FK would join and lock dcim_device.
-        list(NSODeviceManagement.objects.select_for_update(of=("self",)).filter(device_id=instance.pk).order_by())
+        # A row created after this lock already owes its first link; the save does not wait for that row.
+        instance._nso_locked_management = (
+            NSODeviceManagement.objects.select_for_update(of=("self",))
+            .filter(device_id=instance.pk)
+            .values_list("pk", flat=True)
+            .first()
+        )
 
 
 @receiver(post_save, sender="dcim.Device")
@@ -736,7 +744,9 @@ def _request_link_on_address_change(sender, instance, created, **kwargs):
     stored = getattr(instance, "_nso_stored_addresses", None)
     if created or stored is None or stored == tuple(getattr(instance, name) for name in _DEVICE_ADDRESS_FIELDS):
         return
-    management_pk = NSODeviceManagement.objects.filter(device_id=instance.pk).values_list("pk", flat=True).first()
+    management_pk = getattr(instance, "_nso_locked_management", _UNLOCKED)
+    if management_pk is _UNLOCKED:
+        management_pk = NSODeviceManagement.objects.filter(device_id=instance.pk).values_list("pk", flat=True).first()
     if management_pk is None:
         return
     link_runner.request_link(management_pk)
