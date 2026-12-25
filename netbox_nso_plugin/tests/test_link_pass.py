@@ -954,6 +954,47 @@ class TestAddressDemand(_PassCase):
             raise outcome["error"]
         self.assertTrue(NSODeviceManagement.objects.get(pk=outcome["pk"]).link_owed)
 
+    def test_a_row_linked_after_the_save_locked_none_still_owes_the_saved_address(self):
+        """A row created and linked with the old address before the device UPDATE owes a link for the new one."""
+        from dcim.models import Device
+        from django.db import close_old_connections
+        from django.db.models.signals import pre_save
+        from ipam.models import IPAddress
+
+        device = make_device("addr-late", address="192.0.2.110/32")
+        address = IPAddress.objects.create(address="192.0.2.111/32")
+        outcome = {}
+
+        def onboard_and_link():
+            close_old_connections()
+            try:
+                row = manage(device, instance=self.instance, name="addr-late-node")
+                run_link(row.pk, deadline=deadline())
+                outcome["row"] = NSODeviceManagement.objects.get(pk=row.pk)
+            except BaseException as exc:  # noqa: BLE001 (re-raised on the test thread)
+                outcome["error"] = exc
+            finally:
+                connection.close()
+
+        def onboard_during_the_save(sender, instance, **kwargs):
+            if not outcome:
+                worker = threading.Thread(target=onboard_and_link)
+                worker.start()
+                worker.join(60)
+
+        pre_save.connect(onboard_during_the_save, sender=Device, dispatch_uid="test_link_during_the_save")
+        try:
+            with transaction.atomic():
+                saving = Device.objects.get(pk=device.pk)
+                saving.primary_ip4 = address
+                saving.save()
+        finally:
+            pre_save.disconnect(sender=Device, dispatch_uid="test_link_during_the_save")
+        if "error" in outcome:
+            raise outcome["error"]
+        self.assertTrue(outcome["row"].link_ready, "the first link served the old address")
+        self.assertTrue(NSODeviceManagement.objects.get(pk=outcome["row"].pk).link_owed)
+
     def test_an_address_deleted_after_the_footprint_read_does_not_stop_the_tick(self):
         """The claim reads the footprint again when an address it read is deleted before its lock."""
         from dcim.models import Device
