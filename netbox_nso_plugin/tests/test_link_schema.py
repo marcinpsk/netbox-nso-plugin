@@ -128,6 +128,24 @@ class TestDemandTrigger(TestCase):
         self.assertEqual((stale.link_requested, stale.link_served), (stored.link_requested, stored.link_served))
         self.assertTrue(stale.link_ready)
 
+    def test_a_stale_instance_saved_by_name_after_provisioning_reports_the_owed_link(self):
+        """A named save of a stale instance returns every column that ``link_owed`` and ``link_ready`` read."""
+        rows = NSODeviceManagement.objects.filter(pk=self.row.pk)
+        rows.update(onboard_status="provisioning")
+        stale = rows.get()
+        # Another worker completes the provision, which makes the link owed.
+        rows.update(onboard_status="")
+
+        stale.auto_apply = not stale.auto_apply
+        stale.save(update_fields=["auto_apply"])
+
+        stored = rows.get()
+        self.assertTrue(stored.link_owed)
+        self.assertEqual(
+            (stale.onboard_status, stale.link_owed, stale.link_ready),
+            (stored.onboard_status, stored.link_owed, stored.link_ready),
+        )
+
     def test_managed_attributes_reads_only_link_inputs(self):
         self.assertLessEqual({"manage_description", "manage_enabled"}, set(LINK_INPUT_FIELDS))
 
