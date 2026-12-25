@@ -797,6 +797,56 @@ class TestAddressDemand(_PassCase):
         tick()
         self.assertEqual(self.adapter.link_requests()[-1]["body"]["control"]["primary_ip"], "192.0.2.51")
 
+    def test_an_address_save_locks_the_row_before_the_device_as_a_link_claim_does(self):
+        """An address save in a transaction takes L4 and the row before its device UPDATE, so a claim cannot deadlock it."""
+        from dcim.models import Device
+        from django.db import close_old_connections
+        from ipam.models import IPAddress
+
+        from netbox_nso_plugin.apply_state import lock_device_intent_transaction
+
+        from ._outbox_case import wait_until_postgres_blocks
+
+        device = make_device("addr-lock", address="192.0.2.70/32")
+        row = manage(device, instance=self.instance, name="addr-lock-node")
+        run_link(row.pk, deadline=deadline())
+        address = IPAddress.objects.create(address="192.0.2.71/32")
+        requested = NSODeviceManagement.objects.get(pk=row.pk).link_requested
+        backend, outcome, connected = {}, {}, threading.Event()
+
+        def save_address():
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT pg_backend_pid()")
+                    backend["pid"] = cursor.fetchone()[0]
+                connected.set()
+                # A NetBox edit request: the middleware runs the view in one transaction.
+                with transaction.atomic():
+                    saved = Device.objects.get(pk=device.pk)
+                    saved.primary_ip4 = address
+                    saved.save()
+            except BaseException as exc:  # noqa: BLE001 (re-raised on the test thread)
+                outcome["error"] = exc
+            finally:
+                connected.set()
+                connection.close()
+
+        worker = threading.Thread(target=save_address)
+        with transaction.atomic():
+            # The link claim's order: the device intent lock, the management row, then the device row.
+            lock_device_intent_transaction(device.pk)
+            list(NSODeviceManagement.objects.select_for_update(of=("self",)).filter(pk=row.pk))
+            worker.start()
+            self.assertTrue(connected.wait(30), "the address save never connected")
+            wait_until_postgres_blocks(backend["pid"], "the address save", timeout=30)
+            list(Device.objects.select_for_update(of=("self",)).filter(pk=device.pk))
+        worker.join(60)
+        self.assertFalse(worker.is_alive(), "the address save never finished")
+        if "error" in outcome:
+            raise outcome["error"]
+        self.assertEqual(NSODeviceManagement.objects.get(pk=row.pk).link_requested, requested + 1)
+
     def test_an_address_deleted_after_the_footprint_read_does_not_stop_the_tick(self):
         """The claim reads the footprint again when an address it read is deleted before its lock."""
         from dcim.models import Device
