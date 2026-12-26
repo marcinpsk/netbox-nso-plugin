@@ -12,6 +12,7 @@ from netbox_nso_plugin.models import NSOApplyAttempt, NSOApplyExecution
 
 from ._bgp_settlement import BGPSettlementHelpers
 from ._manual_capture_case import post_apply
+from ._refusal_display import EARLIER, recorded_with
 from ._settlement_wire import generation_wire, job_wire
 from .test_apply_selector import _promoted
 from .test_durable_bgp_capture import BGPCaptureCase
@@ -300,6 +301,38 @@ class TestRefusalSettlementRuntime(BGPSettlementHelpers, BGPCaptureCase):
         self.owners[1].refresh_from_db()
         self.assertEqual(self.owners[1].status, "apply_failed")
         self.assertEqual(NSOApplyExecution.objects.get(carrier_job_id=502).consumption_state, "consumed")
+
+    def test_the_sweep_settles_a_refusal_with_an_earlier_catalog_text(self):
+        from netbox_nso_plugin.refusal_protocol import MESSAGES
+        from netbox_nso_plugin.settlement import sweep_static_route_settlements
+
+        self.prepare_automatic()
+        generation = recorded_with(self.terminal(), **EARLIER)
+        self.serve_terminal_evidence(generation)
+
+        self.assertEqual(sweep_static_route_settlements(), (1, 0))
+
+        execution = NSOApplyExecution.objects.get()
+        self.assertEqual(execution.consumption_state, "consumed")
+        self.assertEqual(execution.terminal_projection["refusals"], generation["refusals"])
+        self.owners[1].refresh_from_db()
+        self.assertEqual(self.owners[1].status, "apply_failed")
+        self.assertIn(MESSAGES["write-blocked"].text, self.owners[1].last_apply_error)
+        self.assertNotIn(EARLIER["message"], self.owners[1].last_apply_error)
+        self.management.refresh_from_db()
+        self.assertFalse(self.management.settle_evidence_error)
+
+    def test_an_unknown_message_id_is_reported_for_its_own_job(self):
+        from netbox_nso_plugin.settlement import sweep_static_route_settlements
+
+        self.prepare_automatic()
+        self.serve_terminal_evidence(recorded_with(self.terminal(), message_id="bgp.retired-cause"))
+
+        self.assertEqual(sweep_static_route_settlements(), (1, 0), "the sweep must go on to the next device")
+
+        self.management.refresh_from_db()
+        self.assertEqual(self.management.settle_evidence_error["job_id"], 501)
+        self.assertFalse(NSOApplyExecution.objects.filter(consumption_state="consumed").exists())
 
     def test_malformed_feed_identity_cannot_settle_or_advance_the_cursor(self):
         from netbox_nso_plugin.durable_capture import mapping_epoch

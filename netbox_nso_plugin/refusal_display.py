@@ -4,7 +4,7 @@
 
 import copy
 
-from . import refusal_contract, refusal_protocol
+from . import refusal_contract
 
 INVALID = "invalid refusal evidence"
 UNAVAILABLE = "Execution unavailable; showing previous state."
@@ -15,14 +15,13 @@ _CAUSE_FIELDS = refusal_contract._CAUSE_ORDER
 
 
 def catalog_causes(causes):
-    """Revalidate each complete record and copy text from the installed catalog."""
+    """Check each complete record and give it the reason and text of the installed catalog."""
     if not isinstance(causes, list) or not causes:
         raise refusal_contract.ContractError("invalid catalog refusal")
     projected = []
     for cause in causes:
-        refusal_contract._cause(cause)
-        entry = refusal_protocol.MESSAGES[cause["message_id"]]
-        projected.append({**copy.deepcopy(cause), "reason": entry.reason, "message": entry.text})
+        present = refusal_contract._cause(cause)
+        projected.append({**copy.deepcopy(cause), "reason": present.reason, "message": present.message})
     return projected
 
 
@@ -539,21 +538,30 @@ def document_projection(result):
 
 
 def job_projection(job):
-    """Keep structured refusals outside the ordinary free-form error path."""
+    """Keep structured refusals outside the free-form error path, and replace the raw records by their projection."""
     result = job.get("result")
     if not isinstance(result, dict) or "row_outcomes" not in result:
         return job
     projected = document_projection(result)
-    safe = {**job, **projected, "refusal_summary": projected["summary"]}
+    safe = {
+        **_without_records(job),
+        **projected,
+        "refusal_summary": projected["summary"],
+        "result": _without_records(result),
+    }
     if projected["summary"]:
         safe["error"] = None
         safe["result"] = {
             key: value
-            for key, value in result.items()
-            if key in {"row_outcomes", "refusals", "settlement_owners", "commit_acknowledged"}
-            or key.endswith("_count_by_outcome")
+            for key, value in safe["result"].items()
+            if key in {"settlement_owners", "commit_acknowledged"} or key.endswith("_count_by_outcome")
         }
     return safe
+
+
+def _without_records(evidence):
+    """Drop the members that hold the stored reason and text of a refusal."""
+    return {key: value for key, value in evidence.items() if key not in {"row_outcomes", "refusals"}}
 
 
 def device_execution_summaries(management):
@@ -617,7 +625,7 @@ def settlement_stall_projection(management):
 
 
 def validate_interface_errors(interfaces):
-    """Reject forged catalog records at the interface HTTP boundary."""
+    """Check the shape at the interface HTTP boundary; a row reports its own unreadable refusal."""
     if not isinstance(interfaces, list):
         return
     for interface in interfaces:
@@ -629,6 +637,3 @@ def validate_interface_errors(interfaces):
         for attr in attrs.values():
             if not isinstance(attr, dict):
                 raise refusal_contract.ContractError("invalid interface evidence")
-            error = attr.get("last_apply_error")
-            if isinstance(error, dict) and "refusals" in error:
-                catalog_causes(error["refusals"])

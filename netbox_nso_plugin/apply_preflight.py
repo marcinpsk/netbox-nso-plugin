@@ -238,14 +238,14 @@ _SKIP_TEXT = {
 
 
 def stream_verdicts(preflight):
-    """Label each stream verdict with its display name, cause and skip reason."""
+    """Label each stream verdict with its display name, cause text and skip reason."""
     from .delivery import delivery_keys
 
     labels = {entry.section: entry.label for entry in delivery_keys().values()}
     skips = preflight["skips"]
     return {
         stream: {
-            **verdict,
+            **{key: value for key, value in verdict.items() if key != "refusals"},
             "label": labels[stream],
             "message": verdict_message(verdict),
             "skip": _SKIP_TEXT.get(skips[stream], skips[stream]) if stream in skips else "",

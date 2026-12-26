@@ -20,6 +20,14 @@ class IntendResult:
     keys: tuple[str, ...] = ()
     details: dict | None = None
 
+    @property
+    def refusals(self):
+        """Return the causes of the preflight with the text of the installed catalog."""
+        from .refusal_display import attributed_projection
+
+        causes = self.preflight["refusals"] if self.preflight else []
+        return attributed_projection(causes)["causes"] if causes else []
+
 
 class _Refused(Exception):
     def __init__(self, message, *, ordinary_delivery=False):

@@ -976,7 +976,14 @@ class TestApplyPreflightFlow(_CascadeFlushMixin, IntentPushResetMixin, Transacti
         cause = next(
             record for case in corpus["valid"] for record in case["refusals"] if record["family"] == "interface"
         )
-        refusal = {**cause, "logical_rows": [], "provenance": "current", "sender_phase": "pre_commit_dry_run"}
+        recorded = "The text of an earlier catalog."
+        refusal = {
+            **cause,
+            "message": recorded,
+            "logical_rows": [],
+            "provenance": "current",
+            "sender_phase": "pre_commit_dry_run",
+        }
         adapter = PreflightAdapter(
             lambda selected: preflight_wire(
                 selected,
@@ -986,6 +993,7 @@ class TestApplyPreflightFlow(_CascadeFlushMixin, IntentPushResetMixin, Transacti
             )
         )
         preview = self.preview(adapter)
+        self.assertNotIn(recorded, str(preview))
         self.assertIn("inexpressible-on-ned", preview["streams"]["interface_config"]["message"])
         blocked.refresh_from_db()
         self.assertEqual(blocked.status, "accepted")
