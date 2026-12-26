@@ -59,13 +59,13 @@ class TestPushL2SapIntentForDevice(IntentPushResetMixin, TestCase):
 
     def test_pushes_accepted_saps(self):
         """Accepted SAPs are included in the intent push payload."""
-        from netbox_nso_plugin.delivery import deliver
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         self._make_state(mgmt, status="accepted")
 
         with patch("netbox_nso_plugin.adapter_client.put_l2_sap_intent") as mock_push:
-            deliver("l2_sap", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("l2_sap", self.device.pk, mgmt.adapter_device_id)
 
             mock_push.assert_called_once()
             args = mock_push.call_args[0]
@@ -79,35 +79,37 @@ class TestPushL2SapIntentForDevice(IntentPushResetMixin, TestCase):
 
     def test_excludes_non_accepted_saps(self):
         """SAPs with status=imported are excluded from the intent push."""
-        from netbox_nso_plugin.delivery import deliver
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         self._make_state(mgmt, sap_id="lag-60:1", status="imported")
 
         with patch("netbox_nso_plugin.adapter_client.put_l2_sap_intent") as mock_push:
-            deliver("l2_sap", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("l2_sap", self.device.pk, mgmt.adapter_device_id)
 
             mock_push.assert_called_once()
             assert mock_push.call_args[0][1] == []
 
     def test_an_adapter_failure_is_recorded_and_left_for_the_drain_to_isolate(self):
         """The swallow moved to the drain (#1503 Appendix O): the send itself fails fast."""
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSODeviceManagement
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         self._make_state(mgmt, status="accepted")
 
         with patch("netbox_nso_plugin.adapter_client.put_l2_sap_intent", side_effect=ConnectionError("boom")):
             with self.assertRaises(ConnectionError):
-                deliver("l2_sap", self.device.pk, mgmt.adapter_device_id)
+                deliver_now("l2_sap", self.device.pk, mgmt.adapter_device_id)
 
         assert "l2_sap" in (NSODeviceManagement.objects.get(pk=mgmt.pk).intent_push_errors or {})
 
     def test_an_adapter_error_is_recorded_with_its_code_and_propagates(self):
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSODeviceManagement
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         self._make_state(mgmt, status="accepted")
@@ -115,7 +117,7 @@ class TestPushL2SapIntentForDevice(IntentPushResetMixin, TestCase):
 
         with patch("netbox_nso_plugin.adapter_client.put_l2_sap_intent", side_effect=error):
             with self.assertRaises(AdapterError) as raised:
-                deliver("l2_sap", self.device.pk, mgmt.adapter_device_id)
+                deliver_now("l2_sap", self.device.pk, mgmt.adapter_device_id)
 
         assert raised.exception is error
         errors = NSODeviceManagement.objects.get(pk=mgmt.pk).intent_push_errors or {}

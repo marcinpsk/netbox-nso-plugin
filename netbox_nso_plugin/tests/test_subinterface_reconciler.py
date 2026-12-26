@@ -779,14 +779,15 @@ class TestSubinterfaceWritePath(IntentPushResetMixin, TestCase):
     def test_push_builds_owned_snapshot(self):
         from unittest.mock import patch
 
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.signals import reset_intent_push_state
+
+        from ._outbox_case import deliver_now
 
         self._state(name="ge-0/0/0.100", dot1q=100, status="accepted")
         self._state(name="ge-0/0/0.200", dot1q=200, status="imported")  # not owned → excluded
         reset_intent_push_state()
         with patch("netbox_nso_plugin.adapter_client.put_subinterface_intent") as mock_put:
-            deliver("subinterface", self.device.pk, 42)
+            deliver_now("subinterface", self.device.pk, 42)
         mock_put.assert_called_once()
         ifaces = mock_put.call_args[0][1]
         assert [i["interface_name"] for i in ifaces] == ["ge-0/0/0.100"]
@@ -847,7 +848,8 @@ class TestSubinterfaceWritePath(IntentPushResetMixin, TestCase):
         from django.urls import reverse
 
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
+
+        from ._outbox_case import deliver_now
 
         self._state(name="ge-0/0/0.100", dot1q=100, status="accepted")
         self._state(name="ge-0/0/0.200", dot1q=100, status="imported")
@@ -855,7 +857,7 @@ class TestSubinterfaceWritePath(IntentPushResetMixin, TestCase):
 
         with patch("netbox_nso_plugin.adapter_client.put_subinterface_intent") as mock_put:
             with self.assertRaises(AdapterError) as raised:
-                deliver("subinterface", self.device.pk, self.management.adapter_device_id)
+                deliver_now("subinterface", self.device.pk, self.management.adapter_device_id)
         mock_put.assert_not_called()
         self.assertEqual(raised.exception.code, "validation_error")
         self.assertEqual(raised.exception.detail, {"reason": "blocked_owned_row"})
@@ -893,8 +895,9 @@ class TestSubinterfaceWritePath(IntentPushResetMixin, TestCase):
         from unittest.mock import patch
 
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.signals import reset_intent_push_state
+
+        from ._outbox_case import deliver_now
 
         self._state(name="ge-0/0/0.100", dot1q=100, status="accepted")
         # An owned row without a tag blocks the full snapshot.
@@ -902,7 +905,7 @@ class TestSubinterfaceWritePath(IntentPushResetMixin, TestCase):
         reset_intent_push_state()
         with patch("netbox_nso_plugin.adapter_client.put_subinterface_intent") as mock_put:
             with self.assertRaisesRegex(AdapterError, "dot1q_vlan"):
-                deliver("subinterface", self.device.pk, 42)
+                deliver_now("subinterface", self.device.pk, 42)
         mock_put.assert_not_called()
 
     def test_accept_marks_owned(self):

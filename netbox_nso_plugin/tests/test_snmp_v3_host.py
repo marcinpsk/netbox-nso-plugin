@@ -25,11 +25,11 @@ from unittest.mock import patch
 from dcim.models import Device, DeviceRole, DeviceType, Manufacturer, Site
 from django.test import TestCase
 
-from netbox_nso_plugin.delivery import deliver
 from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOSnmpHostState
 from netbox_nso_plugin.signals import snmp_host_push_blocker
 
 from ._link_case import mark_link_served
+from ._outbox_case import deliver_now
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin
 
@@ -65,7 +65,7 @@ class TestSnmpV3HostPush(IntentPushResetMixin, _HostBase):
 
         reset_intent_push_state()
         with patch("netbox_nso_plugin.adapter_client.put_snmp_intent") as mock_put:
-            deliver("snmp", self.device.pk, self.mgmt.adapter_device_id)
+            deliver_now("snmp", self.device.pk, self.mgmt.adapter_device_id)
         mock_put.assert_called_once()
         self.assertEqual(mock_put.call_args.args[0], self.mgmt.adapter_device_id)
         return mock_put.call_args[0][3]  # hosts
@@ -125,7 +125,7 @@ class TestSnmpV3HostPush(IntentPushResetMixin, _HostBase):
 
         with patch("netbox_nso_plugin.adapter_client.put_snmp_intent") as mock_put:
             with self.assertRaisesRegex(AdapterError, "SNMP snapshot"):
-                deliver("snmp", self.device.pk, self.mgmt.adapter_device_id)
+                deliver_now("snmp", self.device.pk, self.mgmt.adapter_device_id)
 
         mock_put.assert_not_called()
         self.mgmt.refresh_from_db()
@@ -158,7 +158,7 @@ class TestSnmpV3HostPush(IntentPushResetMixin, _HostBase):
 
         with patch("netbox_nso_plugin.adapter_client.put_snmp_intent") as mock_put:
             with self.assertRaisesRegex(AdapterError, "SNMP snapshot is blocked") as raised:
-                deliver("snmp", self.device.pk, self.mgmt.adapter_device_id)
+                deliver_now("snmp", self.device.pk, self.mgmt.adapter_device_id)
 
         self.assertEqual(raised.exception.code, "validation_error")
         mock_put.assert_not_called()

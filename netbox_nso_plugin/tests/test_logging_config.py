@@ -150,9 +150,10 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         self.assertEqual(row.status, "accepted")
 
     def test_nx_device_default_facility_settles_and_pushes_explicit_intent(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOLoggingHostState, NSOPlatformNedMapping
         from netbox_nso_plugin.template_content import _reconcile_logging_config
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._mgmt()
         platform = Platform.objects.create(name="Logging NX default facility", slug="logging-nx-default-facility")
@@ -168,7 +169,7 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         )
 
         with patch("netbox_nso_plugin.adapter_client.put_logging_intent") as put:
-            deliver("logging", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("logging", self.device.pk, mgmt.adapter_device_id)
         # Keep the explicit semantic intent on the write path: the NSO
         # reconciler needs local7 to retract a brownfield non-default facility.
         # Only observed-state comparison canonicalizes local7 to omission.
@@ -269,9 +270,10 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         self.assertEqual(row.status, "accepted")
 
     def test_timos_writer_and_reader_tokens_settle_to_one_canonical_value(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOLoggingHostState, NSOPlatformNedMapping
         from netbox_nso_plugin.template_content import _reconcile_logging_config
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._mgmt()
         platform = Platform.objects.create(name="Logging Nokia tokens", slug="logging-nokia-tokens")
@@ -288,7 +290,7 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         )
 
         with patch("netbox_nso_plugin.adapter_client.put_logging_intent") as put:
-            deliver("logging", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("logging", self.device.pk, mgmt.adapter_device_id)
         host = put.call_args.args[1][0]
         self.assertEqual(host["severity"], "info")
         self.assertEqual(host["facility"], "local6")
@@ -304,9 +306,10 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         self.assertEqual(row.status, "in_sync")
 
     def test_junos_writer_and_reader_tokens_settle_to_one_canonical_value(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOLoggingHostState, NSOPlatformNedMapping
         from netbox_nso_plugin.template_content import _reconcile_logging_config
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._mgmt()
         platform = Platform.objects.create(name="Logging Junos tokens", slug="logging-junos-tokens")
@@ -323,7 +326,7 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         )
 
         with patch("netbox_nso_plugin.adapter_client.put_logging_intent") as put:
-            deliver("logging", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("logging", self.device.pk, mgmt.adapter_device_id)
         host = put.call_args.args[1][0]
         self.assertEqual(host["severity"], "info")
         self.assertEqual(host["facility"], "local7")
@@ -337,9 +340,10 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         self.assertEqual(row.status, "in_sync")
 
     def test_arcos_writer_and_reader_tokens_settle_to_one_canonical_value(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOLoggingHostState, NSOPlatformNedMapping
         from netbox_nso_plugin.template_content import _reconcile_logging_config
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._mgmt()
         platform = Platform.objects.create(name="Logging ArcOS tokens", slug="logging-arcos-tokens")
@@ -356,7 +360,7 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         )
 
         with patch("netbox_nso_plugin.adapter_client.put_logging_intent") as put:
-            deliver("logging", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("logging", self.device.pk, mgmt.adapter_device_id)
         host = put.call_args.args[1][0]
         self.assertEqual(host["severity"], "INFORMATIONAL")
         self.assertEqual(host["facility"], "ALL")
@@ -370,9 +374,10 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         self.assertEqual(row.status, "in_sync")
 
     def test_cisco_writer_and_reader_tokens_settle_to_one_canonical_value(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOLoggingHostState, NSOPlatformNedMapping
         from netbox_nso_plugin.template_content import _reconcile_logging_config
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._mgmt()
         for suffix, ned_id in (
@@ -397,7 +402,7 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
                 )
 
                 with patch("netbox_nso_plugin.adapter_client.put_logging_intent") as put:
-                    deliver("logging", self.device.pk, mgmt.adapter_device_id)
+                    deliver_now("logging", self.device.pk, mgmt.adapter_device_id)
                 host = put.call_args.args[1][0]
                 self.assertEqual(host["severity"], "informational")
                 self.assertEqual(host["facility"], "local5")
@@ -417,8 +422,9 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
                 row.delete()
 
     def test_value_suppressed_default_port_stays_absent_in_push_payload(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOLoggingHostState, NSOPlatformNedMapping
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._mgmt()
         platform = Platform.objects.create(name="Logging push Nokia", slug="logging-push-nokia")
@@ -434,14 +440,15 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         )
 
         with patch("netbox_nso_plugin.adapter_client.put_logging_intent") as put:
-            deliver("logging", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("logging", self.device.pk, mgmt.adapter_device_id)
 
         host = put.call_args.args[1][0]
         self.assertNotIn("port", host)
 
     def test_default_free_family_preserves_explicit_conventional_port(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOLoggingHostState, NSOPlatformNedMapping
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._mgmt()
         platform = Platform.objects.create(name="Logging push Junos", slug="logging-push-junos")
@@ -457,7 +464,7 @@ class TestReconcileLoggingConfig(IntentPushResetMixin, TestCase):
         )
 
         with patch("netbox_nso_plugin.adapter_client.put_logging_intent") as put:
-            deliver("logging", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("logging", self.device.pk, mgmt.adapter_device_id)
 
         self.assertEqual(put.call_args.args[1][0]["port"], 514)
 

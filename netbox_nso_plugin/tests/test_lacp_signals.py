@@ -93,7 +93,7 @@ class TestPushLacpIntentForDevice(_LacpFixtures, _CascadeFlushMixin, IntentPushR
         self.adapter = ReceiptAdapter()
 
     def test_pushes_accepted_bundle_with_members(self):
-        from netbox_nso_plugin.delivery import deliver
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         self._bundle(mgmt, status="accepted")
@@ -101,7 +101,7 @@ class TestPushLacpIntentForDevice(_LacpFixtures, _CascadeFlushMixin, IntentPushR
 
         config, session = self.adapter.patches()
         with config, session:
-            deliver("lacp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("lacp", self.device.pk, mgmt.adapter_device_id)
 
         request = self.adapter.requests[-1]
         bundles = request["body"]["bundles"]
@@ -116,14 +116,14 @@ class TestPushLacpIntentForDevice(_LacpFixtures, _CascadeFlushMixin, IntentPushR
         assert b["members"][0]["port_priority"] == 128
 
     def test_excludes_non_accepted_bundles(self):
-        from netbox_nso_plugin.delivery import deliver
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         self._bundle(mgmt, status="imported")
 
         config, session = self.adapter.patches()
         with config, session:
-            deliver("lacp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("lacp", self.device.pk, mgmt.adapter_device_id)
 
         assert self.adapter.requests[-1]["body"]["bundles"] == []
 
@@ -131,8 +131,9 @@ class TestPushLacpIntentForDevice(_LacpFixtures, _CascadeFlushMixin, IntentPushR
         # NX-P2 belt-and-suspenders: an (impossibly-)accepted vPC bundle is excluded from the
         # push — the writer refuses the whole service on ANY vPC bundle, which would block the
         # legitimate bundles too. The Accept view already refuses it; this is defence in depth.
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOLACPBundleState
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         acquire_overlay(
@@ -141,14 +142,15 @@ class TestPushLacpIntentForDevice(_LacpFixtures, _CascadeFlushMixin, IntentPushR
 
         config, session = self.adapter.patches()
         with config, session:
-            deliver("lacp", self.device.pk, mgmt.adapter_device_id)
+            deliver_now("lacp", self.device.pk, mgmt.adapter_device_id)
 
         assert self.adapter.requests[-1]["body"]["bundles"] == []  # the vPC bundle never enters the write intent
 
     def test_an_adapter_failure_is_recorded_and_left_for_the_drain_to_isolate(self):
         """The swallow moved to the drain (#1503 Appendix O): the send itself fails fast."""
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSODeviceManagement
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         self._bundle(mgmt, status="accepted")
@@ -157,14 +159,15 @@ class TestPushLacpIntentForDevice(_LacpFixtures, _CascadeFlushMixin, IntentPushR
         config, session = self.adapter.patches()
         with config, session:
             with self.assertRaisesRegex(Exception, "Switching preparation failed"):
-                deliver("lacp", self.device.pk, mgmt.adapter_device_id)
+                deliver_now("lacp", self.device.pk, mgmt.adapter_device_id)
 
         assert "lacp" in (NSODeviceManagement.objects.get(pk=mgmt.pk).intent_push_errors or {})
 
     def test_an_adapter_error_is_recorded_with_its_code_and_propagates(self):
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSODeviceManagement
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._make_mgmt()
         self._bundle(mgmt, status="accepted")
@@ -174,7 +177,7 @@ class TestPushLacpIntentForDevice(_LacpFixtures, _CascadeFlushMixin, IntentPushR
         config, session = self.adapter.patches()
         with config, session:
             with self.assertRaises(AdapterError) as raised:
-                deliver("lacp", self.device.pk, mgmt.adapter_device_id)
+                deliver_now("lacp", self.device.pk, mgmt.adapter_device_id)
 
         assert raised.exception.code == "preparation_failed"
         errors = NSODeviceManagement.objects.get(pk=mgmt.pk).intent_push_errors or {}

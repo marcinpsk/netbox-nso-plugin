@@ -239,8 +239,9 @@ class TestSymmetricOwnershipExecutor(TestCase):
     def test_imported_overlay_survives_a_full_delivery_unpromoted(self):
         from ipam.models import VLAN, VLANGroup
 
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOOwnershipManifest, NSOVLANState
+
+        from ._outbox_case import deliver_now
 
         group = VLANGroup.objects.create(name="Ownership delivery", slug=f"nso-{self.device.pk}")
         vlan = VLAN.objects.create(group=group, vid=1715, name="ownership-deliver")
@@ -252,7 +253,7 @@ class TestSymmetricOwnershipExecutor(TestCase):
         )
 
         with patch("netbox_nso_plugin.adapter_client.put_vlan_intent") as put_vlan:
-            deliver("vlan", self.device.pk, self.management.adapter_device_id)
+            deliver_now("vlan", self.device.pk, self.management.adapter_device_id)
 
         put_vlan.assert_called_once()
         state.refresh_from_db()
