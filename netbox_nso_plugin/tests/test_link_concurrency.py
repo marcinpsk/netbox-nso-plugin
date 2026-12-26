@@ -140,7 +140,7 @@ class TestInstanceTrigger(_ConcurrencyCase):
                 with transaction.atomic():
                     NSOInstance.objects.filter(pk=instance.pk).update(adapter_instance_id="corrected")
 
-            update = PidWorker(correct).start(self)
+            update = PidWorker(correct).start(self, release=(release,))
             wait_until_postgres_blocks(update.pid, "the instance id update")
             release.set()
             self.assertEqual(claim.wait_result().result, LinkResult.LINKED)
