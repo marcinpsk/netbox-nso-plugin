@@ -2,6 +2,350 @@
 
 <!-- version list -->
 
+## v1.20.0 (2026-12-26)
+
+### Bug Fixes
+
+- **adapter-client**: Refuse a retirement answer whose outcome is not a string
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`c5ee180`](https://github.com/marcinpsk/netbox-nso-plugin/commit/c5ee180a84c4c79134c7d4239b0446fe9dff0183))
+
+- **authz**: Read a device's management row by key and device
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`17d92b7`](https://github.com/marcinpsk/netbox-nso-plugin/commit/17d92b76d93a4b3b238938e81bfdc81e81b518d4))
+
+- **deployment**: Bound the lock waits of a gate link attempt by its budget
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`785c88c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/785c88c6ce97bcc8990563a65c76dfb475f6cc5c))
+
+- **drain**: Count queued deletion authority as pending in the post-link kick
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`3c231aa`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3c231aaeb271ef46613e670592aba5c48a152752))
+
+- **drain**: Keep owed work and a link backoff after a late link_not_ready
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`4ec563c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4ec563c9f3ff5cf577cbfd9ef46326d30a713f78))
+
+- **drain**: Read the pending scopes of a device in one statement
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`9b710f2`](https://github.com/marcinpsk/netbox-nso-plugin/commit/9b710f2ee40cfe2f2fe5aab5314f4956d869e13d))
+
+- **drain**: Read the periodic drain candidates in one statement
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`f77c660`](https://github.com/marcinpsk/netbox-nso-plugin/commit/f77c660bf214ce506b94dbb3779f030fff2a48bd))
+
+- **drain**: Request a link after link_not_ready only under the claim's control state
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`87370cf`](https://github.com/marcinpsk/netbox-nso-plugin/commit/87370cf70b4f8ac92ef0eaabf769d2d312552bcf))
+
+- **link**: Bound the divergence request with lock_waits_until
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`6c910df`](https://github.com/marcinpsk/netbox-nso-plugin/commit/6c910df5d8a4ff305893c55ff943426354f52333))
+
+- **link**: Bound the fast-path lock waits by the attempt budget
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`3ce7823`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3ce78236037bd2753e7bdf135871796a7ed24508))
+
+- **link**: Bound the pass's divergence lock wait and reload only the link state
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`cb07526`](https://github.com/marcinpsk/netbox-nso-plugin/commit/cb07526c75a11306fbb1da84d6f16d9180478f3e))
+
+- **link**: Bound the Retry lock waits by the attempt budget
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`26df0dd`](https://github.com/marcinpsk/netbox-nso-plugin/commit/26df0dd8fbbb563a4d7d247dbb27985234ff4a33))
+
+- **link**: Bound the tab's read-state lock and keep the pass's lock waits inside its deadline
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`4c07c0c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4c07c0c7adf3fb372e7753ce853dddd125f82505))
+
+- **link**: Carry the pass start database time for skip stamps
+  ([`167ed93`](https://github.com/marcinpsk/netbox-nso-plugin/commit/167ed9360091660213b32ebeae522963f03a998e))
+
+- **link**: Check the link deadline before the kick reads the outbox
+  ([`cbcc4be`](https://github.com/marcinpsk/netbox-nso-plugin/commit/cbcc4beca7fc17b9445f7ca9330eb4967bb2745e))
+
+- **link**: Clear a waiter's backoff only when it is the one the freed identity read
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`298c00e`](https://github.com/marcinpsk/netbox-nso-plugin/commit/298c00e8846adc6fa704bacf32469fb303135a3e))
+
+- **link**: Close review round 1 of the adapter link job
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`8c9620e`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8c9620e54c13467f416b7f97b595be39d7367da1))
+
+- **link**: Close review round 2 of the adapter link job
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`2f22b6f`](https://github.com/marcinpsk/netbox-nso-plugin/commit/2f22b6f8aed762b44f88272b8cda05e8591755c8))
+
+- **link**: Close review round 3 of the adapter link job
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`470d3b7`](https://github.com/marcinpsk/netbox-nso-plugin/commit/470d3b7abcd89cd39bf4de087e487b92fe0182a3))
+
+- **link**: Compare the sent addresses under the device row lock
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`b4df313`](https://github.com/marcinpsk/netbox-nso-plugin/commit/b4df313e0c762044ee17c90fb80b93a6b7e438ee))
+
+- **link**: End the outbox kick after a web link at the link deadline
+  ([`96f1f7b`](https://github.com/marcinpsk/netbox-nso-plugin/commit/96f1f7bfc110edbdae4e8813b24fdb1079b1ff00))
+
+- **link**: Fail the fleet link run on a row that became owed
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`d65a639`](https://github.com/marcinpsk/netbox-nso-plugin/commit/d65a639bacc35f6ca5fef60c742b380cb42881ee))
+
+- **link**: Keep a failed link pass from skipping the drain and the sweep
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`07401e3`](https://github.com/marcinpsk/netbox-nso-plugin/commit/07401e35cee54e5d70ddd6804da6793d3f997cbd))
+
+- **link**: Keep each lock skip in the rotation when the run times out
+  ([`6c905c7`](https://github.com/marcinpsk/netbox-nso-plugin/commit/6c905c7089daa7a2ce4c383ea19d05aa47c951ae))
+
+- **link**: Keep half of the link pass for retirements and owed links
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`c8582e5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/c8582e53c7546eab530efbfa8fe8abfd6a9ad437))
+
+- **link**: Keep the cached device of a row reloaded for the same source
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`3499bac`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3499baca05f054bdd14c336ec42e54397bf5040e))
+
+- **link**: Keep the lock limit over the divergence UPDATE and reload the whole row
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`dc69bd1`](https://github.com/marcinpsk/netbox-nso-plugin/commit/dc69bd1c4109e35c08ece7ea43f87eb90ae4d971))
+
+- **link**: Keep the Retry outcome true for a held waiter and a deleted row
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`d25dde8`](https://github.com/marcinpsk/netbox-nso-plugin/commit/d25dde86d6a2fab839a60e311073786af6e03508))
+
+- **link**: Lock only the management row in the divergence request and survive a deleted row in the
+  tab ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`2d55a43`](https://github.com/marcinpsk/netbox-nso-plugin/commit/2d55a43f546b1f84df59b84fa155f0cb245d0526))
+
+- **link**: Move a lock-skipped divergent row behind the others in the next pass
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`5eb26b8`](https://github.com/marcinpsk/netbox-nso-plugin/commit/5eb26b858dee1cd4e1efa5c6b418e06da38354e1))
+
+- **link**: Move a lock-skipped retirement behind the others in the next pass
+  ([`8728090`](https://github.com/marcinpsk/netbox-nso-plugin/commit/872809091f7de6f98fcff2dad2995be2aa2a89ce))
+
+- **link**: Name each device that renders a management address in the claim footprint
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`8107902`](https://github.com/marcinpsk/netbox-nso-plugin/commit/810790212f79d10c1a51bcd4dbf4b7bbf0ec178f))
+
+- **link**: Read rows before the inventory and reload the row after a divergence request
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`47f2f01`](https://github.com/marcinpsk/netbox-nso-plugin/commit/47f2f016c38df64e87600561a9a0c3b513c36a8c))
+
+- **link**: Read the device addresses in a statement after the row lock
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`74c1313`](https://github.com/marcinpsk/netbox-nso-plugin/commit/74c1313145c1bd3db714be8b6aa1fe4cf45355ad))
+
+- **link**: Read the skip clock before the deadline check in each pass
+  ([`a33e0dd`](https://github.com/marcinpsk/netbox-nso-plugin/commit/a33e0dd2dd15419519b283b04b8d90216b48947d))
+
+- **link**: Reload a divergent row only while it belongs to the device that was read
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`6883065`](https://github.com/marcinpsk/netbox-nso-plugin/commit/68830656b7b4def6e2c279886ce62e8ddbdd774a))
+
+- **link**: Reload a row only while its device and NSO source are unchanged
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`541ddb4`](https://github.com/marcinpsk/netbox-nso-plugin/commit/541ddb4dc974452a3f5f7d90a491f7162555710f))
+
+- **link**: Reload the whole tab row and compare the binding in the divergence request
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`6d08f3f`](https://github.com/marcinpsk/netbox-nso-plugin/commit/6d08f3f48f81e362ed1d2bea62dcaaa76b629293))
+
+- **link**: Report a lock timeout in Retry as a warning
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`5902201`](https://github.com/marcinpsk/netbox-nso-plugin/commit/59022010cddd269941143d5bd8f9dfa5c73f82b0))
+
+- **link**: Request a diverged link only for the row state the caller read
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`01cd92e`](https://github.com/marcinpsk/netbox-nso-plugin/commit/01cd92ed9551c918e3d54d414223edfaa77b1bab))
+
+- **link**: Stamp a lock skip with the database time of its attempt
+  ([`0b5d649`](https://github.com/marcinpsk/netbox-nso-plugin/commit/0b5d649ecc21ffa181ded58e09c249e1cf1d166b))
+
+- **link**: Stamp each lock skip with the time of the skip
+  ([`9656438`](https://github.com/marcinpsk/netbox-nso-plugin/commit/965643837c16c3f055b37358bcc1d853e8c2f129))
+
+- **link**: Start the pass clock before its database read
+  ([`baed7af`](https://github.com/marcinpsk/netbox-nso-plugin/commit/baed7afbe8a38d35adadb4077edda036e59db02b))
+
+- **link**: Stop pass stages at the deadline and reload every link field
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`2e155ac`](https://github.com/marcinpsk/netbox-nso-plugin/commit/2e155ac9d4be20528052f30f85e481c1b321952a))
+
+- **management**: Reload after a named save of an instance built with an existing key
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`11aca83`](https://github.com/marcinpsk/netbox-nso-plugin/commit/11aca83a108234746ca3dfd98e9a8eb7fe47e9bd))
+
+- **management**: Reload after any save of an instance that has a primary key
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`81e7201`](https://github.com/marcinpsk/netbox-nso-plugin/commit/81e72012bebccde43ed0dc6a164e3e4638f51a42))
+
+- **management**: Reload the link state with the demand after a management save
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`68d9d7c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/68d9d7c7a4f6a8a87000224e796a6b1f97897bc7))
+
+- **management**: Reload the onboard status with the link state after a save
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`066d991`](https://github.com/marcinpsk/netbox-nso-plugin/commit/066d991d5d790c862ead6875cc5ff93ad61e1885))
+
+- **management**: Return the link demand that a management save raised
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`53ba00f`](https://github.com/marcinpsk/netbox-nso-plugin/commit/53ba00f9a0e9fe11b18e075eb346038a36fd9a94))
+
+- **management**: Return the stored row after a save that can raise link demand
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`6e47440`](https://github.com/marcinpsk/netbox-nso-plugin/commit/6e47440ff278062e228dc77d7d0bcf183826a485))
+
+- **opengrep**: Match keep_skips() by name in the rotation-skip exemption
+  ([`7497d51`](https://github.com/marcinpsk/netbox-nso-plugin/commit/7497d51906f4714370956e8566f9d5a87ffe22a5))
+
+- **signals**: Compare only the address fields a partial save writes
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`bb60c88`](https://github.com/marcinpsk/netbox-nso-plugin/commit/bb60c88ca2aff22cc6297fd9c0d42dcabe973aa1))
+
+- **signals**: Ignore a partial device save that names no address field
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`fe788f5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/fe788f5f8803394bf2f400890270712bc8911ff0))
+
+- **signals**: Lock only the management row before a device address UPDATE
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`1b4bd0a`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1b4bd0af26dd864224b8bde1c57e04398261a4d6))
+
+- **signals**: Lock the management row before a device address UPDATE
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`bf2a916`](https://github.com/marcinpsk/netbox-nso-plugin/commit/bf2a91600c226ec7a61cca11065437a6c3e09deb))
+
+- **signals**: Skip only a claim-held row in the address demand write
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`8af68bd`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8af68bdec98f56ee9faf9ec26a5356f401129be5))
+
+- **signals**: Write address demand only to the row locked before the UPDATE
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`308bbaf`](https://github.com/marcinpsk/netbox-nso-plugin/commit/308bbafdb72091b75afb006307dc642a775af2ab))
+
+- **views**: Reload a management row only while it belongs to the page's device
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`93eab17`](https://github.com/marcinpsk/netbox-nso-plugin/commit/93eab172b59cedb7d0897807cdeb17a5bfd7dd1d))
+
+- **views**: Reload the tab's row in the link request's transaction
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`bd96aa9`](https://github.com/marcinpsk/netbox-nso-plugin/commit/bd96aa99b39200ba7e1ededb3e18cd493f7bf68b))
+
+### Chores
+
+- **deps**: Bump jsdom
+  ([`224565a`](https://github.com/marcinpsk/netbox-nso-plugin/commit/224565a081e51b99d3f1cb36a84cf9362a33c9b9))
+
+- **deps**: Bump the python-minor-patch group with 2 updates
+  ([`2126ad5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/2126ad550c3504fa06211bf6a90c2d10e072e88c))
+
+- **opengrep**: Match bare and module-qualified link attempts and bounds
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`4578557`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4578557895d00ddf97fd63fafbb7fc9d086047c3))
+
+### Continuous Integration
+
+- Pin the joined adapter to 6474f65 on develop
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`706a119`](https://github.com/marcinpsk/netbox-nso-plugin/commit/706a1199e941b357eb67765730e40dabca36fb0f))
+
+- Pin the joined adapter to 67a3340
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`2a6d676`](https://github.com/marcinpsk/netbox-nso-plugin/commit/2a6d6762c4c45b9dcd7e5d76dbd942a624c592da))
+
+- Pin the joined adapter to cf1596c
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`08b8f2a`](https://github.com/marcinpsk/netbox-nso-plugin/commit/08b8f2aea83b7e00d631eb2e5c11f1a4c6f29e15))
+
+### Documentation
+
+- **readme**: End open provision attempts before the adapter link cutover
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`7061059`](https://github.com/marcinpsk/netbox-nso-plugin/commit/706105930eb50ebbbe580a95c4d3d52de64ca167))
+
+- **readme**: Say that only the fleet --link run passes a provisioning row
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`0055d21`](https://github.com/marcinpsk/netbox-nso-plugin/commit/0055d21bd4703b51c13d6ede73f5c7a6892504bd))
+
+### Features
+
+- **link**: Link each management row to the adapter with one fenced link job
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`6efc9fd`](https://github.com/marcinpsk/netbox-nso-plugin/commit/6efc9fd786182175725e3d6200de65cd82ccdffe))
+
+### Testing
+
+- Start linked fixture rows through one helper
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`bf3c0e3`](https://github.com/marcinpsk/netbox-nso-plugin/commit/bf3c0e37abe1288b26d5cfe36041e06f1c101c2f))
+
+- Start more linked fixture rows through the helper
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`c4b7a73`](https://github.com/marcinpsk/netbox-nso-plugin/commit/c4b7a732f0e16ae4ae3cd8976ef126083e885af4))
+
+- **contract**: Start the settlement feed cursor after the link's sync job
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`c02b9d3`](https://github.com/marcinpsk/netbox-nso-plugin/commit/c02b9d3f492387ed2a7cb12be3fac48d9e9c6e63))
+
+- **contract**: Wait for the link's sync job before the Apply preflight
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`4c8ab0b`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4c8ab0b6d3973a6b5a03f2a081d890ddf83d075e))
+
+- **contract**: Wait on the link's own sync job by its id
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`aab2bcf`](https://github.com/marcinpsk/netbox-nso-plugin/commit/aab2bcf608ae771b6cdbd3fcca78a2076bb41ad8))
+
+- **drain**: Require the limit on each branch of the candidate statement
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`8757b77`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8757b77571b85de67ab4c1791599826a1acca304))
+
+- **jobs**: Assert the drain's own deadline, not a finished drain
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`67d6f63`](https://github.com/marcinpsk/netbox-nso-plugin/commit/67d6f634ca2a7c45e944ee5c7bea508858c626da))
+
+- **jobs**: Keep the end-to-end send check in the slow-snapshot test
+  ([`9188152`](https://github.com/marcinpsk/netbox-nso-plugin/commit/91881522d74ca5b0b1bedf21ea0d876994230cca))
+
+- **link**: Cancel a holder until it ends and check the cancel reason
+  ([`53b5dd9`](https://github.com/marcinpsk/netbox-nso-plugin/commit/53b5dd92c09e6e1f809430276a74c45626e33974))
+
+- **link**: Cancel the lock wait of a holder whose setup timed out
+  ([`5b6fb8d`](https://github.com/marcinpsk/netbox-nso-plugin/commit/5b6fb8d9904dba85621fb42d5611eef2b290069f))
+
+- **link**: Cover a holder lock wait that starts after the setup timeout
+  ([`a26c483`](https://github.com/marcinpsk/netbox-nso-plugin/commit/a26c483862efc3ea431f999020532a145a705131))
+
+- **link**: Describe the address save lock without the device intent lock
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`75aed28`](https://github.com/marcinpsk/netbox-nso-plugin/commit/75aed280d6470fa1f290239571ca4281b7bdbcf2))
+
+- **link**: Join each address-save worker before teardown
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`83f04cd`](https://github.com/marcinpsk/netbox-nso-plugin/commit/83f04cdec435b9d7a92ed775b46e96d95507ca63))
+
+- **link**: Join each link test worker before its test tears down
+  ([`d5d7496`](https://github.com/marcinpsk/netbox-nso-plugin/commit/d5d74962fc8659a28cce8ec53ccc7f4fa0850a3c))
+
+- **link**: Make two link tests reach the defects they name
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`309d3f5`](https://github.com/marcinpsk/netbox-nso-plugin/commit/309d3f5300c5a4cc57b9390604d62cd0c97169d1))
+
+- **link**: Prove the worker cleanup and end lock holders that time out
+  ([`e0de764`](https://github.com/marcinpsk/netbox-nso-plugin/commit/e0de7644cfcc9764e542f237ff8b402e45dd9d99))
+
+- **link**: Release the held claim before the update worker joins
+  ([`4898005`](https://github.com/marcinpsk/netbox-nso-plugin/commit/4898005ce14a1c8bc3de6b6748ea9e787283084c))
+
+- **link**: Require a recorded link and fresh demand in the address record tests
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`b54d3c0`](https://github.com/marcinpsk/netbox-nso-plugin/commit/b54d3c01c99046e0bb3226f6e2f8a445f9b4eb50))
+
+- **structure**: Review the conditional demand bump after link_not_ready
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`f8dd033`](https://github.com/marcinpsk/netbox-nso-plugin/commit/f8dd03352e298b487609ab55d13ebadf2dfcd11d))
+
+
 ## v1.19.2 (2026-12-22)
 
 ### Bug Fixes
