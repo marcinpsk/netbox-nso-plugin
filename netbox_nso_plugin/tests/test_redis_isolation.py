@@ -161,14 +161,13 @@ class TestProcessSeparation(SimpleTestCase):
         connection.restore(key, 0, connection.dump(key), replace=True, idletime=DAY + 600)
         execute = Pipeline.execute
 
-        def execute_then_write(pipe, *args, **kwargs):
-            result = execute(pipe, *args, **kwargs)
+        def write_then_execute(pipe, *args, **kwargs):
             writer.set(key, "new")
-            return result
+            return execute(pipe, *args, **kwargs)
 
         # Scan only this key: a stale key of the test above is still in use on another worker.
         own_key = patch.object(connection, "scan_iter", return_value=[key.encode()])
-        with own_key, patch.object(Pipeline, "execute", execute_then_write):
+        with own_key, patch.object(Pipeline, "execute", write_then_execute):
             delete_stale_keys(connection)
 
         self.assertEqual(connection.get(key), b"new")
