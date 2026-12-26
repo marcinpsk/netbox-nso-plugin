@@ -188,9 +188,13 @@ class TestDeliveryWaitsForTheLink(_GateCase):
 
         self.adapter.fallback = SimpleNamespace(handle=hold_the_first_send)
         started = time.monotonic()
-        with patch.object(link_runner, "in_web_request", return_value=True):
+        with (
+            patch.object(link_runner, "in_web_request", return_value=True),
+            patch.object(drain, "drain_key", wraps=drain.drain_key) as drained,
+        ):
             run = run_link(self.row.pk, deadline=started + 5)
         self.assertEqual(run.result, LinkResult.LINKED)
+        self.assertEqual(drained.call_count, 1, "the kick started a key after the link deadline")
         self.assertLess(time.monotonic() - started, 20, "the kick outlasted the link deadline")
         self.assertEqual(len(_intent_sends(self.adapter)), 1, "a parked key started after the link deadline")
 

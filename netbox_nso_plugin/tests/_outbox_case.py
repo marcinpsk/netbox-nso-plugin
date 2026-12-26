@@ -782,7 +782,10 @@ class HeldRowLock:
 
     def __enter__(self):
         self.thread.start()
-        assert self.held.wait(10), "the holder never took the row lock"
+        if not self.held.wait(10):
+            # A lock taken after this point would outlive the test.
+            self.__exit__(None, None, None)
+            raise AssertionError("the holder never took the row lock")
         return self
 
     def __exit__(self, *exc):

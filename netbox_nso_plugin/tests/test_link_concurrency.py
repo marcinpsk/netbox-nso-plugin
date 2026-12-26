@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import threading
 import time
+import unittest
 
 from django.db import IntegrityError, connection, transaction
-from django.test import TransactionTestCase
+from django.test import SimpleTestCase, TransactionTestCase
 
 from netbox_nso_plugin import link_runner
 from netbox_nso_plugin.apply_state import lock_device_intent_transaction
@@ -49,7 +50,11 @@ class Holder:
 
     def __enter__(self):
         self.thread.start()
-        assert self.ready.wait(15), "the holder never finished its work"
+        if not self.ready.wait(15):
+            # A transaction that finishes its work after this point would outlive the test.
+            self.release.set()
+            self.thread.join(15)
+            raise AssertionError("the holder never finished its work")
         if self.error is not None:
             raise self.error
         return self
@@ -87,6 +92,26 @@ class PidWorker(Worker):
         super().start(case, release=release)
         assert self.started.wait(10)
         return self
+
+
+class TestWorkerCleanup(SimpleTestCase):
+    def test_a_failed_test_releases_its_worker_then_joins_it(self):
+        """A test that fails before it releases its worker still ends the worker before its teardown."""
+        release = threading.Event()
+        workers = []
+
+        class Failing(unittest.TestCase):
+            def runTest(inner):  # noqa: N805 (the outer test case is self)
+                workers.append(Worker(lambda: release.wait(60)).start(inner, release=(release,)))
+                inner.fail("an assertion fails while the worker waits")
+
+        result = unittest.TestResult()
+        started = time.monotonic()
+        Failing().run(result)
+        self.assertEqual(len(result.failures), 1)
+        self.assertEqual(result.errors, [])
+        self.assertFalse(workers[0].thread.is_alive(), "the worker outlived its test")
+        self.assertLess(time.monotonic() - started, 10, "the cleanup joined the worker before it released it")
 
 
 class _ConcurrencyCase(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
