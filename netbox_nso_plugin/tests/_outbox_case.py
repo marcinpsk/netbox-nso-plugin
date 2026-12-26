@@ -65,15 +65,18 @@ def open_provision_attempt(management, *, job_id=None):
 def make_mgmt(device, tag: str, adapter_device_id: int):
     from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
+    from ._link_case import mark_link_served
+
     inst, _ = NSOInstance.objects.get_or_create(
         name=f"cl-{tag}-inst", defaults={"adapter_instance_id": f"cl-{tag}-inst"}
     )
-    return NSODeviceManagement.objects.create(
+    management = NSODeviceManagement.objects.create(
         device=device,
         nso_instance=inst,
         nso_device_name=f"nso-cl-{tag}-{device.pk}",
-        adapter_device_id=adapter_device_id,
     )
+    # A served link, as a finished link attempt leaves it: intent delivery waits for one (#1930).
+    return mark_link_served(management, adapter_device_id=adapter_device_id, source_epoch=None)
 
 
 def make_managed(tag: str, adapter_device_id: int, index: int = 1):
@@ -530,6 +533,8 @@ class ReceiptAdapter:
 
     def __init__(self, respond=None):
         self.receipts: dict[str, dict] = {}
+        #: The adapter's link fence maximum, which a restore reads (#1930).
+        self.max_link_seq = 0
         self.receipt_reads: list[dict] = []
         self.global_max_route_id: int | None = None
         self.include_global_max_route_id = True
@@ -625,7 +630,7 @@ class ReceiptAdapter:
         pinned against a real socket instead (``test_intent_outbox_deadline``).
         """
         session = MagicMock(spec=_REAL_SESSION)
-        session.request.side_effect = self._handle
+        session.request.side_effect = self.handle
         return session
 
     def patches(self):
@@ -638,6 +643,12 @@ class ReceiptAdapter:
             patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=CFG),
             patch("netbox_nso_plugin.adapter_client.requests.Session", side_effect=self.session),
         )
+
+    def handle(self, method, url, **kwargs):
+        """Answer one request as the far side does; a composed double delegates here."""
+        if method == "GET" and url.endswith("/api/v1/netbox-devices/link-fence"):
+            return make_response(200, {"max_link_seq": self.max_link_seq})
+        return self._handle(method, url, **kwargs)
 
     def _handle(self, method, url, **kwargs):
         if self.fail_with is not None:
@@ -747,6 +758,19 @@ class ReceiptAdapter:
         self._owned.setdefault(adapter_device_id, set()).update(members)
 
 
+def end_waiting_holder(holder) -> None:
+    """End a holder whose setup timed out: release it and cancel its lock wait until its thread ends."""
+    holder.release.set()
+    end = time.monotonic() + 20
+    while holder.thread.is_alive() and time.monotonic() < end:
+        if holder.pid is not None:
+            with connection.cursor() as cursor:
+                # A release event cannot interrupt a lock wait in PostgreSQL.
+                cursor.execute("SELECT pg_cancel_backend(%s)", [holder.pid])
+        holder.thread.join(0.5)
+    assert not holder.thread.is_alive(), "the holder thread never ended"
+
+
 class HeldRowLock:
     """Hold FOR UPDATE on one row from a second connection, as an operator edit does."""
 
@@ -755,6 +779,7 @@ class HeldRowLock:
         self.release = threading.Event()
         self.held = threading.Event()
         self.pid = None
+        self.error = None
         self.thread = threading.Thread(target=self._hold, daemon=True)
 
     def _hold(self):
@@ -766,12 +791,16 @@ class HeldRowLock:
                 list(type(self.row).objects.select_for_update(of=("self",)).filter(pk=self.row.pk).order_by())
                 self.held.set()
                 self.release.wait(30)
+        except Exception as exc:  # noqa: BLE001 (kept for the test that set up this holder)
+            self.error = exc
         finally:
             connection.close()
 
     def __enter__(self):
         self.thread.start()
-        assert self.held.wait(10), "the holder never took the row lock"
+        if not self.held.wait(10):
+            end_waiting_holder(self)
+            raise AssertionError("the holder never took the row lock")
         return self
 
     def __exit__(self, *exc):

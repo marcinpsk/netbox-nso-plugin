@@ -8,12 +8,13 @@ from django.db.models import F
 from django.test import TestCase
 
 from netbox_nso_plugin.adapter_client import AdapterError, bound_session, reset_interfaces_doc_capability
-from netbox_nso_plugin.models import NSOFamilyObservation, NSOFamilyReadState
+from netbox_nso_plugin.link_runner import LinkResult, run_link
+from netbox_nso_plugin.models import NSODeviceManagement, NSOFamilyObservation, NSOFamilyReadState
 from netbox_nso_plugin.read_gate import gated_family_run, observe_aggregate
 from netbox_nso_plugin.reconcile import reconcile_category
 
+from ._link_case import deadline
 from ._observation_case import ObservationTransport, interface_observation, ip_observation, observation
-from ._outbox_case import mirror_update
 from .test_gated_reconcile import _make
 from .test_read_gate import _INC_B, _rs
 
@@ -23,6 +24,11 @@ class TestObservationSnapshot(TestCase):
         self.device, self.management = _make(f"obs{uuid4().hex[:8]}", manage_interfaces=True, manage_description=True)
         reset_interfaces_doc_capability()
         self.addCleanup(reset_interfaces_doc_capability)
+
+    def _link_adapter(self):
+        from ._link_adapter import LinkAdapter
+
+        return LinkAdapter((self.management.nso_instance.adapter_instance_id,)).install(self)
 
     def _publish(self, family="interface_attributes", *, revision=1, body=lambda: None, pre_body=None, snapshot=None):
         return gated_family_run(
@@ -257,48 +263,52 @@ class TestObservationSnapshot(TestCase):
         self.assertFalse(NSOFamilyObservation.objects.exists())
 
     def test_source_rekey_deletes_snapshots(self):
-        from netbox_nso_plugin import adapter_client
-        from netbox_nso_plugin.signals import _sync_source_change
-
+        adapter = self._link_adapter()
         self._publish()
         self._publish("interface_ip")
+        NSODeviceManagement.objects.filter(pk=self.management.pk).update(nso_device_name=f"{self.device.name}-renamed")
         self.management.refresh_from_db()
-        mirror_update(self.management, source_rekey_pending=True)
-        transport = ObservationTransport(
-            self.management.adapter_device_id, observation("interface_attributes"), observation("interface_ip")
+        self.assertTrue(self.management.source_rekey_pending)
+        self.assertTrue(NSOFamilyObservation.objects.exists())
+        # A refused link records nothing, so only the claim can delete the snapshots.
+        adapter.refuse_next.append(
+            (409, {"error": {"code": "conflict", "message": "busy", "detail": {"reason": "device_busy"}}})
         )
-        transport.patch_result = {"source_epoch": 2}
-        with bound_session(transport.session()):
-            self.assertTrue(_sync_source_change(self.management, adapter_client))
+
+        self.assertEqual(run_link(self.management.pk, deadline=deadline()).result, LinkResult.FAILED)
+
         self.assertFalse(NSOFamilyObservation.objects.exists())
 
     def test_adapter_relink_deletes_snapshots(self):
-        from netbox_nso_plugin import adapter_client
-        from netbox_nso_plugin.signals import _onboard_into_adapter
-
+        adapter = self._link_adapter()
+        adapter.next_id = self.management.adapter_device_id + 1
         self._publish()
         self._publish("interface_ip")
+
+        self.assertEqual(run_link(self.management.pk, deadline=deadline()).result, LinkResult.LINKED)
+
         self.management.refresh_from_db()
-        transport = ObservationTransport(
-            self.management.adapter_device_id, observation("interface_attributes"), observation("interface_ip")
-        )
-        transport.onboard_result = {"id": self.management.adapter_device_id + 1, "source_epoch": 1}
-        with bound_session(transport.session()):
-            self.assertTrue(_onboard_into_adapter(self.management, adapter_client))
+        self.assertEqual(self.management.adapter_device_id, adapter.next_id - 1)
         self.assertFalse(NSOFamilyObservation.objects.exists())
 
-    def test_adapter_relink_with_reused_id_deletes_snapshots(self):
-        from netbox_nso_plugin import adapter_client
-        from netbox_nso_plugin.signals import _onboard_into_adapter
-
-        self._publish()
-        self.management.refresh_from_db()
-        transport = ObservationTransport(
-            self.management.adapter_device_id, observation("interface_attributes"), observation("interface_ip")
+    def test_adapter_relink_with_reused_id_and_a_new_source_epoch_deletes_snapshots(self):
+        adapter = self._link_adapter()
+        adapter.next_id = self.management.adapter_device_id
+        adapter.add_device(
+            netbox_device_id=self.device.pk,
+            nso_instance=self.management.nso_instance.adapter_instance_id,
+            nso_device_name=self.management.nso_device_name,
+            source_epoch=2,
         )
-        transport.onboard_result = {"id": self.management.adapter_device_id, "source_epoch": 1}
-        with bound_session(transport.session()):
-            self.assertTrue(_onboard_into_adapter(self.management, adapter_client))
+        self._publish()
+        # The row knows epoch 1 of the same adapter device: only the epoch differs.
+        NSODeviceManagement.objects.filter(pk=self.management.pk).update(adapter_source_epoch=1)
+
+        self.assertEqual(run_link(self.management.pk, deadline=deadline()).result, LinkResult.LINKED)
+
+        self.management.refresh_from_db()
+        self.assertEqual(self.management.adapter_device_id, self.device.pk)
+        self.assertEqual(self.management.adapter_source_epoch, 2)
         self.assertFalse(NSOFamilyObservation.objects.exists())
 
     def test_identity_change_during_body_rolls_back_publication(self):
@@ -318,27 +328,30 @@ class TestObservationSnapshot(TestCase):
         self.assertEqual(NSOFamilyObservation.objects.get().revision, 1)
 
     def test_adapter_remap_deletes_snapshots(self):
-        from unittest.mock import patch
+        from netbox_nso_plugin import link_runner
+        from netbox_nso_plugin.sync_cache import _snapshot
 
-        from netbox_nso_plugin.models import NSODeviceManagement
-        from netbox_nso_plugin.sync_cache import reconcile_device_links
+        from ._link_case import mark_link_served
 
-        from .test_sync_cache import _adapter_row
-
+        adapter = self._link_adapter()
+        adapter.next_id = self.management.adapter_device_id + 100
+        moved_id = adapter.add_device(
+            netbox_device_id=self.device.pk,
+            nso_instance=self.management.nso_instance.adapter_instance_id,
+            nso_device_name=self.management.nso_device_name,
+        )
         self._publish()
         self._publish("interface_ip")
-        self.management.refresh_from_db()
-        moved = _adapter_row(self.management, id=self.management.adapter_device_id + 100)
-        with (
-            patch("netbox_nso_plugin.adapter_client.list_devices", return_value=[moved]),
-            patch("netbox_nso_plugin.adapter_client.set_scope", return_value={}),
-            patch("netbox_nso_plugin.adapter_client.sync_notify", return_value=None),
-            self.captureOnCommitCallbacks(execute=True),
-        ):
-            reconcile_device_links(NSODeviceManagement.objects.filter(pk=self.management.pk))
+        # The first publication adopts the store incarnation and requests a link; serve it.
+        mark_link_served(self.management, adapter_device_id=self.management.adapter_device_id)
 
+        # The served row's adapter device moved: the link pass requests and runs its link.
+        snapshot = _snapshot(list(NSODeviceManagement.objects.select_related("nso_instance")))
+        result = link_runner.drain_link_requests(snapshot, deadline=deadline(), rotation={})
+
+        self.assertEqual((result.requested, result.linked), (1, 1))
         self.management.refresh_from_db()
-        self.assertEqual(self.management.adapter_device_id, moved["id"])
+        self.assertEqual(self.management.adapter_device_id, moved_id)
         self.assertFalse(NSOFamilyObservation.objects.exists())
         self.assertFalse(
             NSOFamilyReadState.objects.filter(

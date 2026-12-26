@@ -119,7 +119,7 @@ class TestConsumptionIsOnceAndMonotone(_SettlementCase):
         _own(sr, mgmt, generation=44, orphan=True)
         self.adapter.store.terminal_job(31, job_type="sync")
 
-        # A caller whose in-memory row is stale — exactly what the link repair leaves behind.
+        # A caller whose in-memory row is stale, as a link run leaves the caller's object.
         mgmt.adapter_device_id = 999
 
         result = consume_static_route_settlements(mgmt)
@@ -204,9 +204,11 @@ class TestCursorEpoch(_SettlementCase):
 
     def test_a_device_remap_within_one_incarnation_resets_the_cursor(self):
         """S4.2b — the same store, a different adapter device, whose counter restarts at 1."""
+        import time
+
+        from netbox_nso_plugin import link_runner
         from netbox_nso_plugin.models import NSODeviceManagement
         from netbox_nso_plugin.settlement import consume_static_route_settlements
-        from netbox_nso_plugin.sync_cache import reconcile_device_links
 
         for arm in ("moved", "reused", "reonboard"):
             with self.subTest(arm=arm):
@@ -249,13 +251,15 @@ class TestCursorEpoch(_SettlementCase):
                         netbox_device_id=device.pk,
                     )
                 else:
-                    # The missing device must be onboarded by the link repair.
+                    # The link creates the missing device again.
                     store.devices.pop(100)
 
-                reconcile_device_links([NSODeviceManagement.objects.get(pk=mgmt.pk)])
+                link_runner.request_link(mgmt.pk)
+                run = link_runner.run_link(mgmt.pk, deadline=time.monotonic() + 30)
+                assert run == link_runner.LinkRun(link_runner.LinkResult.LINKED, True), f"{arm}: {run}"
 
                 row = NSODeviceManagement.objects.get(pk=mgmt.pk)
-                assert row.adapter_device_id not in (None, 100), f"{arm}: the link was not repaired"
+                assert row.adapter_device_id not in (None, 100), f"{arm}: the link did not remap the row"
                 new_id = row.adapter_device_id
                 store.terminal_job(new_id, job_type="sync")
 
@@ -679,9 +683,8 @@ class TestStaleFullSaveCannotRewindTheCursor(_SettlementCase):
 
     ``.update()`` protects the consumer's write from being *clobbered on the way out*; it
     does nothing about a full ``save()`` that lands afterwards from an instance loaded
-    before it. Several sweeps load a management row, make an adapter call, and only then
-    save — the window is real and it is where the row's other durable records already had
-    to be protected. Monotonicity and unresolved execution retention are worth exactly as much as
+    before it. An edit form loads a management row long before it saves it: the window is
+    real and it is where the row's other durable records already had to be protected. Monotonicity and unresolved execution retention are worth exactly as much as
     that protection covers them.
     """
 
@@ -736,29 +739,6 @@ class TestStaleFullSaveCannotRewindTheCursor(_SettlementCase):
         assert row.settle_stall_attempts == 3, "a stale full save reset unresolved execution tracking"
         assert row.settle_stall_seq == 1
         assert row.settle_stall_first_seen_at is not None
-
-    def test_the_link_repairs_save_cannot_rewind_the_cursor(self):
-        """The named production holder: load the row, call the adapter, then save it."""
-        from netbox_nso_plugin.models import NSODeviceManagement
-        from netbox_nso_plugin.settlement import consume_static_route_settlements
-        from netbox_nso_plugin.sync_cache import reconcile_device_links
-
-        device = _make_device("repairsave")
-        mgmt = _make_mgmt(device, "repairsave", 112, adapter=self.adapter)
-        sr = _route("10.14.0.0/16", "10.14.0.1", devices=[device])
-        _own(sr, mgmt, generation=82, orphan=True)
-        self.adapter.store.terminal_job(112, job_type="sync")
-
-        # The sweep materializes its candidate list first; the adapter has no device 112,
-        # so this row is broken and will be re-saved once the snapshot comes back.
-        rows = list(NSODeviceManagement.objects.filter(pk=mgmt.pk))
-
-        assert consume_static_route_settlements(mgmt).consumed == 1
-        assert self._cursor(mgmt).settle_cursor_seq == 1
-
-        reconcile_device_links(rows)
-
-        assert self._cursor(mgmt).settle_cursor_seq == 1, "the link repair's save rewound the cursor"
 
     def test_the_refresh_covers_every_field_the_consumer_writes(self):
         """Asserted explicitly: a settlement column added later cannot miss the refresh."""

@@ -23,6 +23,7 @@ from django.test import RequestFactory, TestCase, TransactionTestCase
 
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
+from ._link_case import mark_link_served
 from ._outbox_case import marking_mode, without_commit_drain
 from ._ownership_case import acquire_overlay, save_overlay_fixture
 from ._static_route_case import _assign_and_accept, _unassign_and_retire
@@ -51,12 +52,12 @@ def _make_mgmt(device, tag: str, adapter_device_id: int):
     inst, _ = NSOInstance.objects.get_or_create(
         name=f"ob-{tag}-inst", defaults={"adapter_instance_id": f"ob-{tag}-inst"}
     )
-    return NSODeviceManagement.objects.create(
+    management = NSODeviceManagement.objects.create(
         device=device,
         nso_instance=inst,
         nso_device_name=f"nso-ob-{tag}-{device.pk}",
-        adapter_device_id=adapter_device_id,
     )
+    return mark_link_served(management, adapter_device_id=adapter_device_id, source_epoch=None)
 
 
 def _entries(device, scope):
@@ -427,8 +428,7 @@ class TestOutboxTeardown(_CascadeFlushMixin, IntentPushResetMixin, TransactionTe
         self._pending_entry()
         before = [e.pk for e in _entries(self.device, "static_route")]
 
-        with patch("netbox_nso_plugin.adapter_client.delete_device"):
-            self.mgmt.delete()
+        self.mgmt.delete()
 
         assert [e.pk for e in _entries(self.device, "static_route")] == before
         assert NSOIntentOutboxEntry.objects.filter(device=self.device).count() == len(before)
@@ -439,8 +439,7 @@ class TestOutboxTeardown(_CascadeFlushMixin, IntentPushResetMixin, TransactionTe
         self._pending_entry()
         device_id = self.device.pk
 
-        with patch("netbox_nso_plugin.adapter_client.delete_device"):
-            self.device.delete()
+        self.device.delete()
 
         assert not NSOIntentOutboxEntry.objects.filter(device_id=device_id).exists()
 
@@ -457,8 +456,7 @@ class TestOutboxTeardown(_CascadeFlushMixin, IntentPushResetMixin, TransactionTe
         NSOIntentOutboxEntry.objects.all().delete()
         device_id = self.device.pk
 
-        with patch("netbox_nso_plugin.adapter_client.delete_device"):
-            self.device.delete()
+        self.device.delete()
 
         assert not NSOIntentOutboxEntry.objects.filter(device_id=device_id).exists()
 
@@ -566,8 +564,7 @@ class TestOutboxTeardown(_CascadeFlushMixin, IntentPushResetMixin, TransactionTe
         assert NSOISISFlexAlgoState.objects.filter(management=self.mgmt, algo_id=130).exists()
         device_id = self.device.pk
 
-        with patch("netbox_nso_plugin.adapter_client.delete_device"):
-            self.device.delete()
+        self.device.delete()
 
         assert not Device.objects.filter(pk=device_id).exists()
         assert not NSOISISFlexAlgoState.objects.filter(management_id=self.mgmt.pk).exists()

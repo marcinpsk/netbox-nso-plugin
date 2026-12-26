@@ -41,13 +41,17 @@ def _make_mgmt(device, tag: str, adapter_device_id: int | None, *, adapter=None)
     inst, _ = NSOInstance.objects.get_or_create(
         name=f"se-{tag}-inst", defaults={"adapter_instance_id": f"se-{tag}-inst"}
     )
-    with patch("netbox_nso_plugin.signals._sync_committed_scope_to_adapter"):
-        management = NSODeviceManagement.objects.create(
-            device=device,
-            nso_instance=inst,
-            nso_device_name=f"nso-se-{tag}",
-            adapter_device_id=adapter_device_id,
-        )
+    management = NSODeviceManagement.objects.create(
+        device=device,
+        nso_instance=inst,
+        nso_device_name=f"nso-se-{tag}",
+    )
+    if adapter_device_id is not None:
+        from ._link_case import mark_link_served
+
+        # A listed device carries source epoch 1: serve that epoch, or the link pass sees a diverged link.
+        epoch = 1 if adapter is not None else None
+        mark_link_served(management, adapter_device_id=adapter_device_id, source_epoch=epoch)
     if adapter is not None and adapter_device_id is not None:
         adapter.store.add_device(
             nso_instance=inst.name,

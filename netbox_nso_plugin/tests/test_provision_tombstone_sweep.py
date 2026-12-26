@@ -15,6 +15,7 @@ from django.test import SimpleTestCase, TestCase, TransactionTestCase
 from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
+from ._link_case import mark_link_served
 from ._outbox_case import HeldRowLock, make_device, short_lock_timeout, system_job
 from .mixins import _CascadeFlushMixin
 
@@ -168,18 +169,18 @@ class TestProvisionTombstoneSweep(TestCase):
             "provision-success-fields",
             with_management=True,
         )
+        mark_link_served(management)
+        requested = management.link_requested
         stored_name = management.nso_device_name
         management.nso_device_name = "stale-in-memory-name"
 
-        with (
-            patch("netbox_nso_plugin.signals._sync_committed_scope_to_adapter") as sync,
-            self.captureOnCommitCallbacks(execute=True),
-        ):
-            _apply_terminal_evidence(management, tombstone)
+        _apply_terminal_evidence(management, tombstone)
 
         management.refresh_from_db()
         self.assertEqual(management.nso_device_name, stored_name)
-        sync.assert_called_once_with(type(management), management.pk, False)
+        # Only the onboard_status change asks for the link.
+        self.assertEqual(management.link_requested, requested + 1)
+        self.assertTrue(management.link_owed)
 
     def test_failed_provision_logs_the_attempt_status_and_error_code(self):
         from netbox_nso_plugin.provision_lifecycle import sweep_provision_tombstones
@@ -699,7 +700,12 @@ class TestProvisionTombstoneSweep(TestCase):
         management.refresh_from_db()
         self.assertEqual((checked, closed), (1, 1))
         self.assertEqual(management.onboard_status, "provision_failed")
-        self.assertEqual(management.onboard_error, "Provisioning failed. See the server log.")
+        self.assertEqual(
+            management.onboard_error,
+            "Provisioning failed. Delete this NSO management record and provision the device again. "
+            "See the server log.",
+        )
+        self.assertFalse(management.link_owed)
         offboard.assert_not_called()
 
     def test_offboard_404_is_success(self):

@@ -31,6 +31,7 @@ from django.test import TransactionTestCase
 
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
+from ._link_case import mark_link_served
 from ._outbox_case import ReceiptAdapter, without_commit_drain
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
@@ -69,7 +70,7 @@ def _route_http(*, respond=None, response=_DEFAULT_RESPONSE, error=None):
 @contextlib.contextmanager
 def _quiet_fixture():
     """Build a fixture without its own commit callbacks reaching the adapter."""
-    with patch("netbox_nso_plugin.signals._sync_committed_scope_to_adapter"), without_commit_drain():
+    with without_commit_drain():
         yield
 
 
@@ -95,6 +96,7 @@ class TestStaticRouteFleetResync(_CascadeFlushMixin, IntentPushResetMixin, Trans
                 nso_device_name=f"nso-fleet-{tag}",
                 adapter_device_id=adapter_device_id,
             )
+            mark_link_served(mgmt, adapter_device_id=adapter_device_id, source_epoch=None)
         return device, mgmt
 
     def _own_route(self, mgmt, prefix: str, next_hop: str, status: str = "accepted"):

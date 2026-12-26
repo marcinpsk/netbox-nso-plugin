@@ -4059,3 +4059,174 @@ def stamp_link_after_failure(management, now):
                 _mirror_management(management, adapter_link_attempted_at=now)
             except Exception:
                 log_failure()
+
+
+def link_send_outside_the_runner(adapter_client, netbox_device_id, body, seq):
+    # ruleid: nso-link-send-outside-runner
+    adapter_client.link_device(netbox_device_id, body, link_seq=seq)
+    # ruleid: nso-link-send-outside-runner
+    link_device(netbox_device_id, body, link_seq=seq)
+    # ruleid: nso-link-send-outside-runner
+    adapter_client.unlink_device(netbox_device_id, body, link_seq=seq)
+    # ruleid: nso-link-send-outside-runner
+    unlink_device(netbox_device_id, body, link_seq=seq)
+    # ok: nso-link-send-outside-runner
+    adapter_client.get_link_fence()
+    # ok: nso-link-send-outside-runner
+    # ruleid: nso-link-attempt-unbounded-lock-wait
+    link_runner.run_link(netbox_device_id, deadline=seq)
+
+
+def link_record_outside_the_runner(row, rows, message):
+    # ruleid: nso-link-record-outside-runner
+    row.link_served = 3
+    # ruleid: nso-link-record-outside-runner
+    row.link_claim_token = ""
+    # ruleid: nso-link-record-outside-runner
+    row.link_control_seq = 9
+    # ruleid: nso-link-record-outside-runner
+    row.adapter_link_error = message
+    # ruleid: nso-link-record-outside-runner
+    rows.update(link_served=3)
+    # ruleid: nso-link-record-outside-runner
+    rows.update(link_claim_token="", link_claimed_at=None)
+    # ruleid: nso-link-record-outside-runner
+    rows.update(link_control_seq=9)
+    # ruleid: nso-link-record-outside-runner
+    rows.update(adapter_link_error=message)
+    # ruleid: nso-link-record-outside-runner
+    update_mirror_fields(row, adapter_link_error=message)
+    # ruleid: nso-link-record-outside-runner
+    intent_state.update_mirror_fields(row, adapter_link_error=message)
+    # ruleid: nso-link-record-outside-runner
+    update_mirror_fields(row, link_served=3)
+    # ruleid: nso-link-record-outside-runner
+    intent_state.update_mirror_fields(row, link_claim_token="")
+    # ruleid: nso-link-record-outside-runner
+    update_mirror_fields(row, link_control_seq=9)
+    # ruleid: nso-link-record-outside-runner
+    row.adapter_device_id = 17
+    # ruleid: nso-link-record-outside-runner
+    update_mirror_fields(row, adapter_device_id=17)
+    # ruleid: nso-link-record-outside-runner
+    intent_state.update_mirror_fields(row, link_served=3)
+    # ruleid: nso-link-record-outside-runner
+    update_mirror_fields(row, link_claim_token="")
+    # ruleid: nso-link-record-outside-runner
+    intent_state.update_mirror_fields(row, link_control_seq=9)
+    # ruleid: nso-link-record-outside-runner
+    intent_state.update_mirror_fields(row, adapter_device_id=17)
+    # ruleid: nso-link-record-outside-runner
+    NSODeviceManagement.objects.filter(pk=row.pk).update(adapter_device_id=17)
+    # ruleid: nso-link-record-outside-runner
+    models.NSODeviceManagement.objects.filter(pk=row.pk).update(adapter_device_id=17)
+    # ok: nso-link-record-outside-runner
+    rows.update(last_sync_status="succeeded")
+    # ok: nso-link-record-outside-runner
+    error = row.adapter_link_error
+    # ok: nso-link-record-outside-runner
+    NSOProvisionTombstone.objects.filter(pk=row.pk).update(adapter_device_id=17)
+    # ok: nso-link-record-outside-runner
+    update_mirror_fields(row, last_sync_status="succeeded")
+
+
+def link_request_direct_bump(row, rows):
+    # ruleid: nso-link-request-direct-bump
+    rows.update(link_requested=F("link_requested") + 1)
+    # ruleid: nso-link-request-direct-bump
+    row.link_requested = 4
+    # ok: nso-link-request-direct-bump
+    # ruleid: nso-link-attempt-unbounded-lock-wait
+    link_runner.request_link(row.pk)
+
+
+def divergence_link_request(row, devices_by_owner):
+    if link_runner.current_adapter_device(row, devices_by_owner) is None:
+        # ruleid: nso-divergence-link-request-unconditional, nso-link-attempt-unbounded-lock-wait
+        link_runner.request_link(row.pk)
+        # ok: nso-divergence-link-request-unconditional
+        link_runner.request_divergent_link(row)
+
+
+def divergence_link_request_in_a_scan(rows, devices_by_owner):
+    for row in rows:
+        if current_adapter_device(row, devices_by_owner) is not None:
+            continue
+        # ruleid: nso-divergence-link-request-unconditional, nso-link-attempt-unbounded-lock-wait
+        request_link(row.pk)
+
+
+def explicit_link_retry(row):
+    # ok: nso-divergence-link-request-unconditional
+    # ruleid: nso-link-attempt-unbounded-lock-wait
+    link_runner.request_link(row.pk)
+
+
+def bare_device_delete(adapter_client, device_id):
+    # ruleid: nso-bare-device-delete-outside-provision
+    adapter_client.delete_provisioned_device(device_id)
+    # ruleid: nso-bare-device-delete-outside-provision
+    delete_provisioned_device(device_id)
+    # ok: nso-bare-device-delete-outside-provision
+    adapter_client.get_device(device_id)
+
+
+def render_reloads_the_row(mgmt):
+    # ruleid: nso-render-whole-row-reload
+    mgmt.refresh_from_db()
+    # ok: nso-render-whole-row-reload
+    mgmt.refresh_if_same_source()
+    # ok: nso-render-whole-row-reload
+    mgmt.refresh_from_db(fields=["intent_push_errors"])
+
+
+def operator_link_attempt(link_runner, management_pk, deadline):
+    # ruleid: nso-link-attempt-unbounded-lock-wait
+    link_runner.request_link(management_pk)
+    # ruleid: nso-link-attempt-unbounded-lock-wait
+    link_runner.run_link(management_pk, deadline=deadline)
+    # ruleid: nso-link-attempt-unbounded-lock-wait
+    request_link(management_pk)
+    # ruleid: nso-link-attempt-unbounded-lock-wait
+    run_link(management_pk, deadline=deadline)
+    with jobs.lock_waits_until(deadline):
+        # ok: nso-link-attempt-unbounded-lock-wait
+        run_link(management_pk, deadline=deadline)
+    try:
+        with lock_waits_until(deadline):
+            # ok: nso-link-attempt-unbounded-lock-wait
+            link_runner.request_link(management_pk)
+            # ok: nso-link-attempt-unbounded-lock-wait
+            return link_runner.run_link(management_pk, deadline=deadline)
+    except OperationalError:
+        raise
+
+
+def pass_skips_a_row(rotation, due, now):
+    def keep_skips():
+        rotation["retirement_skipped"] = dict(skipped)
+
+    def skip(pk):
+        # ok: nso-rotation-skip-kept-at-each-skip
+        skipped[pk] = now
+        rotation["lock_skipped"] = dict(skipped)
+
+    for retirement in due:
+        try:
+            run_retirement(retirement)
+        except _RunTimedOut:
+            # ok: nso-rotation-skip-kept-at-each-skip
+            skipped[retirement.pk] = now
+            keep_skips()
+            raise
+        if retirement.locked:
+            # ruleid: nso-rotation-skip-kept-at-each-skip
+            skipped[retirement.pk] = now
+        if retirement.diverged:
+            # ruleid: nso-rotation-skip-kept-at-each-skip
+            skipped[retirement.pk] = now
+            log_progress()
+        for row in retirement.rows:
+            # ok: nso-rotation-skip-kept-at-each-skip
+            values[row.pk] = now
+    keep_skips()

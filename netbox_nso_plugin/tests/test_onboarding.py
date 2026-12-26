@@ -189,6 +189,7 @@ class TestProvisionClaimReconciliation(_CascadeFlushMixin, TransactionTestCase):
         primary_address, oob_address = device_mgmt_addresses(device)
         request_body = {
             "nso_instance": self.instance.adapter_instance_id,
+            "netbox_device_id": device.pk,
             "device_name": nso_name,
             "address": primary_address or oob_address,
             "ned_id": "test-ned:test-ned",
@@ -900,34 +901,35 @@ class TestOnboardCandidate(TestCase):
         self.assertTrue(res["ok"])
         self.assertIsNone(prov.call_args.kwargs["oob_ip"])
 
-    def test_success_creates_provisioning_row_and_gates_signal(self):
-        """Enqueue → row created in 'provisioning' with the job id; the adapter-push signal
-        is GATED (no onboard/set_scope/sync_notify) until the job completes."""
-        from netbox_nso_plugin.models import NSODeviceManagement
+    def test_success_creates_provisioning_row_that_owes_no_link(self):
+        """Enqueue → row created in 'provisioning' with the job id; it owes no link until the job completes."""
+        from netbox_nso_plugin.models import NSODeviceManagement, NSOProvisionTombstone
         from netbox_nso_plugin.onboarding import onboard_candidate
 
         d = self._mapped_device("good-rtr")
-        with (
-            patch(
-                "netbox_nso_plugin.adapter_client.provision_device",
-                return_value={"job_id": "77", "nso_device_name": "good-rtr", "status": "queued"},
-            ) as prov,
-            patch("netbox_nso_plugin.adapter_client.onboard_device") as onboard,
-            patch("netbox_nso_plugin.adapter_client.set_scope") as set_scope,
-        ):
+        with patch(
+            "netbox_nso_plugin.adapter_client.provision_device",
+            return_value={"job_id": "77", "nso_device_name": "good-rtr", "status": "queued"},
+        ) as prov:
             res = onboard_candidate(d, self.instance)
         self.assertTrue(res["ok"] and res["provisioning"])
         self.assertEqual(res["job_id"], "77")
         mgmt = NSODeviceManagement.objects.get(device=d)
         self.assertEqual(mgmt.onboard_status, "provisioning")
         self.assertEqual(mgmt.onboard_job_id, "77")
-        self.assertIsNone(mgmt.adapter_device_id)  # not mapped yet — signal was gated
-        onboard.assert_not_called()
-        set_scope.assert_not_called()
+        self.assertIsNone(mgmt.adapter_device_id)
+        self.assertFalse(mgmt.link_owed)
+        self.assertFalse(mgmt.link_ready)
+        tombstone = NSOProvisionTombstone.objects.get(netbox_device_id=d.pk)
+        self.assertEqual(mgmt.provision_attempt_id, tombstone.provision_attempt_id)
         prov.assert_called_once()
         _, kw = prov.call_args
         self.assertEqual(kw["ned_id"], "cisco-ios-cli-6.114")
         self.assertEqual(kw["authgroup"], "network")
+        self.assertEqual(kw["netbox_device_id"], d.pk)
+        self.assertEqual(kw["link_seq"], tombstone.link_seq)
+        self.assertEqual(tombstone.canonical_request["link_seq"], tombstone.link_seq)
+        self.assertEqual(tombstone.canonical_request["netbox_device_id"], d.pk)
 
     def test_no_job_id_no_management(self):
         """If the adapter returns no job id (enqueue failed) → error and no row created."""
@@ -1001,13 +1003,13 @@ class TestAdvanceProvisioning(TestCase):
         }
 
         with patch("netbox_nso_plugin.adapter_client.get_provision_attempt", return_value=evidence) as poll:
-            with patch("netbox_nso_plugin.adapter_client.onboard_device", return_value={"id": 4242}):
-                result = advance_provisioning(mgmt)
+            result = advance_provisioning(mgmt)
 
         poll.assert_called_once_with(tombstone.provision_attempt_id)
         self.assertEqual(result["status"], "ready")
         mgmt.refresh_from_db()
         self.assertEqual(mgmt.onboard_status, "")
+        self.assertTrue(mgmt.link_owed)
 
     def test_a_transient_poll_failure_is_reported_as_a_poll_error(self):
         """The dashboard must tell 'still running' apart from 'the poll itself failed'."""

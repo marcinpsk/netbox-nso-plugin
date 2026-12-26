@@ -76,11 +76,15 @@ def _values(row):
 
 
 def _digest_values(row):
-    """Leave out management delivery and settlement records: they change without an acquisition input."""
+    """Leave out management delivery and settlement records: they change without an acquisition input.
+
+    The adapter mapping stays in: a remap between preview and confirm must refuse the confirmation.
+    """
     values = _values(row)
     if row._meta.label_lower == "netbox_nso_plugin.nsodevicemanagement":
         for name in row._STALE_SAVE_PROTECTED_FIELDS:
-            del values[name]
+            if name not in row._LINK_MAPPING_FIELDS:
+                del values[name]
     return values
 
 

@@ -32,6 +32,7 @@ from netbox_nso_plugin.ownership_grants import OwnershipGrant
 from ._adapter_http import make_response, make_session
 from ._authority_case import concurrent_writer
 from ._candidate_render_case import ACCEPTED_AT
+from ._link_case import mark_link_served
 from ._manual_capture_case import post_apply
 from ._outbox_case import (
     ReceiptAdapter,
@@ -48,6 +49,9 @@ from .mixins import IntentPushDeliveryMixin, IntentPushResetMixin, _CascadeFlush
 
 User = get_user_model()
 TEST_PASSWORD = "testpass789"  # noqa: S105
+_PROVISION_FAILED = (
+    "Provisioning failed. Delete this NSO management record and provision the device again. See the server log."
+)
 
 
 def _queued_incumbent_job(job_type="sync"):
@@ -165,7 +169,7 @@ class TestOnboardingDashboardView(ViewTestBase):
     def test_dashboard_shows_partial_status_with_degraded_surfaces(self, _list, _neds):
         """The managed-row status column renders a warning 'partial' badge whose tooltip
         names the stale surfaces, from the cached mgmt fields (no fresh adapter poll)."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk))
         mgmt.last_sync_status = "partial"
         mgmt.degraded_surfaces = ["bgp", "ospf"]
         mgmt.save(update_fields=["last_sync_status", "degraded_surfaces"])
@@ -254,8 +258,7 @@ class TestOnboardingDashboardView(ViewTestBase):
     def test_quick_manage_creates_management(self):
         """POST to quick_manage creates the management record for an external device.
 
-        The NSODeviceManagement post_save signal fires and attempts an adapter call,
-        which it swallows on error — so no adapter mock is needed here.
+        The new row owes its adapter link and the link job runs it later, so no adapter mock is needed.
         """
         ext = Device.objects.create(
             name="ext-router-02", device_type=self.device.device_type, role=self.device.role, site=self.device.site
@@ -299,8 +302,8 @@ class TestOnboardingDashboardView(ViewTestBase):
 class TestOnboardStatusView(ViewTestBase):
     """Provision-tombstone sweep endpoint polled by the dashboard.
 
-    The success path proves the gated adapter-push signal re-fires after the sole completion
-    owner advances the management row.
+    The success path proves that the row owes its adapter link after the sole completion
+    owner advances it.
     """
 
     def _provisioning_mgmt(self, name, job_id="99"):
@@ -329,9 +332,6 @@ class TestOnboardStatusView(ViewTestBase):
         mgmt.refresh_from_db()
         self.assertEqual(mgmt.onboard_status, "provisioning")
 
-    @patch("netbox_nso_plugin.adapter_client.sync_notify", return_value=None)
-    @patch("netbox_nso_plugin.adapter_client.set_scope")
-    @patch("netbox_nso_plugin.adapter_client.onboard_device", return_value={"id": 321})
     @patch(
         "netbox_nso_plugin.adapter_client.get_provision_attempt",
         return_value={
@@ -339,17 +339,16 @@ class TestOnboardStatusView(ViewTestBase):
             "result": {"ok": True, "steps": [{"step": "create", "status": "ok"}], "device_id": None},
         },
     )
-    def test_succeeded_job_flips_ready_and_fires_signal(self, _attempt, onboard, _scope, _notify):
+    def test_succeeded_job_flips_ready_and_owes_the_link(self, _attempt):
         mgmt = self._provisioning_mgmt("prov-ok")
-        # The mapping push is deferred to transaction.on_commit; TestCase never commits.
-        with self.captureOnCommitCallbacks(execute=True):
-            resp = self._post_status(mgmt)
+        self.assertFalse(mgmt.link_owed)
+        resp = self._post_status(mgmt)
         self.assertEqual(resp.json()["status"], "ready")
         mgmt.refresh_from_db()
         self.assertEqual(mgmt.onboard_status, "")
-        # Flipping to ready re-fires the (now un-gated) adapter mapping signal.
-        onboard.assert_called_once()
-        self.assertEqual(mgmt.adapter_device_id, 321)
+        # The link job binds the device later; the poll does not link inline.
+        self.assertTrue(mgmt.link_owed)
+        self.assertIsNone(mgmt.adapter_device_id)
 
     @patch(
         "netbox_nso_plugin.adapter_client.get_provision_attempt",
@@ -365,11 +364,11 @@ class TestOnboardStatusView(ViewTestBase):
         mgmt = self._provisioning_mgmt("prov-stepfail")
         resp = self._post_status(mgmt)
         self.assertEqual(resp.json()["status"], "provision_failed")
-        self.assertEqual(resp.json()["error"], "Provisioning failed. See the server log.")
+        self.assertEqual(resp.json()["error"], _PROVISION_FAILED)
         self.assertNotIn("timeout", resp.content.decode())
         mgmt.refresh_from_db()
         self.assertEqual(mgmt.onboard_status, "provision_failed")
-        self.assertEqual(mgmt.onboard_error, "Provisioning failed. See the server log.")
+        self.assertEqual(mgmt.onboard_error, _PROVISION_FAILED)
 
     @patch(
         "netbox_nso_plugin.adapter_client.get_provision_attempt",
@@ -379,11 +378,11 @@ class TestOnboardStatusView(ViewTestBase):
         mgmt = self._provisioning_mgmt("prov-jobfail")
         resp = self._post_status(mgmt)
         self.assertEqual(resp.json()["status"], "provision_failed")
-        self.assertEqual(resp.json()["error"], "Provisioning failed. See the server log.")
+        self.assertEqual(resp.json()["error"], _PROVISION_FAILED)
         self.assertNotIn("600s", resp.content.decode())
         mgmt.refresh_from_db()
         self.assertEqual(mgmt.onboard_status, "provision_failed")
-        self.assertEqual(mgmt.onboard_error, "Provisioning failed. See the server log.")
+        self.assertEqual(mgmt.onboard_error, _PROVISION_FAILED)
 
     def test_already_terminal_is_idempotent(self):
         """A row that already reached a terminal state just reports it (no adapter poll)."""
@@ -523,11 +522,8 @@ class TestNSODeviceManagementListView(ViewTestBase):
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_list_polls_and_refreshes_last_sync(self, mock_session_cls, mock_cfg):
         """List view refreshes cached last_sync_* via one bulk list_devices poll."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 16
-        mgmt.last_sync_at = None
-        mgmt.last_sync_status = ""
-        mgmt.save(update_fields=["adapter_device_id", "last_sync_at", "last_sync_status"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=16)
+        mirror_update(mgmt, last_sync_at=None, last_sync_status="")
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -548,7 +544,8 @@ class TestNSODeviceManagementListView(ViewTestBase):
                         "id": 16,
                         "nso_instance": "view-nso-id",
                         "nso_device_name": "view-router-01",
-                        "netbox_device_id": None,
+                        "netbox_device_id": self.device.pk,
+                        "source_epoch": 1,
                         "last_sync_at": "2025-06-01T10:00:00Z",
                         "last_sync_status": "succeeded",
                     }
@@ -571,24 +568,15 @@ class TestNSODeviceManagementListView(ViewTestBase):
         self.assertEqual(mgmt.last_sync_status, "succeeded")
         self.assertIsNotNone(mgmt.last_sync_at)
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_successful_poll_keeps_adapter_link_error(self, mock_session_cls, mock_cfg):
         """A poll finding the device synced 'succeeded' must NOT retire an adapter_link_error.
 
-        The two live on different clocks: the error is a failed plugin→adapter scope push, the
-        status is the adapter→NSO device sync, stamped whenever the adapter last synced. A
-        'succeeded' that predates the failure would clear the banner (and its "Retry adapter
-        link" button) for a scope that never landed. Only the successful push or the retry
-        action clears it."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 16
-        mgmt.save(update_fields=["adapter_device_id"])
-        # Stage the stale error exactly as production writes it — .update() fires no signals,
-        # so the save above can't prematurely clear it.
+        The two live on different clocks: the error is a failed link attempt, the status is the
+        adapter→NSO device sync, stamped whenever the adapter last synced. The mirror pass never
+        writes adapter_link_error; only a recorded link attempt clears it."""
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=16)
         mirror_update(mgmt, adapter_link_error="Internal Server Error", last_sync_status="")
 
         mock_cfg.return_value = {
@@ -607,7 +595,8 @@ class TestNSODeviceManagementListView(ViewTestBase):
                         "id": 16,
                         "nso_instance": "view-nso-id",
                         "nso_device_name": "view-router-01",
-                        "netbox_device_id": None,
+                        "netbox_device_id": self.device.pk,
+                        "source_epoch": 1,
                         "last_sync_at": "2025-06-01T10:00:00Z",
                         "last_sync_status": "succeeded",
                     }
@@ -626,16 +615,11 @@ class TestNSODeviceManagementListView(ViewTestBase):
         self.assertEqual(mgmt.last_sync_status, "succeeded")  # the poll did run
         self.assertEqual(mgmt.adapter_link_error, "Internal Server Error")
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_failed_poll_keeps_adapter_link_error(self, mock_session_cls, mock_cfg):
         """A poll whose device-level sync is NOT 'succeeded' must keep the link error visible."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 16
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=16)
         mirror_update(mgmt, adapter_link_error="Internal Server Error", last_sync_status="")
 
         mock_cfg.return_value = {
@@ -654,7 +638,8 @@ class TestNSODeviceManagementListView(ViewTestBase):
                         "id": 16,
                         "nso_instance": "view-nso-id",
                         "nso_device_name": "view-router-01",
-                        "netbox_device_id": None,
+                        "netbox_device_id": self.device.pk,
+                        "source_epoch": 1,
                         "last_sync_at": "2025-06-01T10:00:00Z",
                         "last_sync_status": "failed",
                     }
@@ -672,19 +657,13 @@ class TestNSODeviceManagementListView(ViewTestBase):
         mgmt.refresh_from_db()
         self.assertEqual(mgmt.adapter_link_error, "Internal Server Error")
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_list_renders_partial_badge_and_caches_degraded_surfaces(self, mock_session_cls, mock_cfg):
         """A 'partial' device renders a warning badge in the table whose tooltip lists
         the stale surfaces, and caches degraded_surfaces on the row."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 17
-        mgmt.last_sync_status = ""
-        mgmt.degraded_surfaces = None
-        mgmt.save()
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=17)
+        mirror_update(mgmt, last_sync_status="", degraded_surfaces=None)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -702,7 +681,8 @@ class TestNSODeviceManagementListView(ViewTestBase):
                         "id": 17,
                         "nso_instance": "view-nso-id",
                         "nso_device_name": "view-router-01",
-                        "netbox_device_id": None,
+                        "netbox_device_id": self.device.pk,
+                        "source_epoch": 1,
                         "last_sync_at": "2025-06-01T10:00:00Z",
                         "last_sync_status": "partial",
                         "degraded_surfaces": ["bgp", "ospf"],
@@ -724,9 +704,6 @@ class TestNSODeviceManagementListView(ViewTestBase):
 
         mgmt.refresh_from_db()
         self.assertEqual(mgmt.degraded_surfaces, ["bgp", "ospf"])
-
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
@@ -1305,16 +1282,11 @@ class TestNSODeviceActionView(ViewTestBase):
     def test_post_unknown_action_redirects(self):
         """POST with unknown action redirects with error message."""
         # Set adapter_device_id so action path is exercised
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         url = reverse("plugins:netbox_nso_plugin:nsodevicemanagement_action", args=[mgmt.pk, "unknown-action"])
         response = self.client.post(url)
         self.assertEqual(response.status_code, 302)
-
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
 
     def test_post_no_adapter_id_redirects(self):
         """POST when device is not onboarded redirects with warning."""
@@ -1327,9 +1299,7 @@ class TestNSODeviceActionView(ViewTestBase):
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_sync_success_redirect(self, mock_session_cls, mock_cfg):
         """POST sync with adapter success redirects."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -1345,16 +1315,11 @@ class TestNSODeviceActionView(ViewTestBase):
         response = self.client.post(url)
         self.assertEqual(response.status_code, 302)
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_sync_ajax_success(self, mock_session_cls, mock_cfg):
         """AJAX POST sync returns JSON on success."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -1372,16 +1337,11 @@ class TestNSODeviceActionView(ViewTestBase):
         data = json.loads(response.content)
         self.assertEqual(data["status"], "ok")
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_sync_conflict_ajax(self, mock_session_cls, mock_cfg):
         """AJAX POST reports that the conflicting sync job is queued."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -1417,18 +1377,13 @@ class TestNSODeviceActionView(ViewTestBase):
             },
         )
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_refresh_nso_state_ajax_success(self, mock_session_cls, mock_cfg):
         """S5a C: Refresh NSO state (the CDB-only adapter read) rides the generic
         dispatch: the `refresh-nso-state` action calls the adapter path
         /actions/sync-from-nso and returns the job id."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -1449,16 +1404,11 @@ class TestNSODeviceActionView(ViewTestBase):
         called_path = session.request.call_args.args[1] if session.request.call_args.args else ""
         self.assertIn("/actions/sync-from-nso", str(called_path) + str(session.request.call_args))
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_sync_conflict_reports_queued_incumbent_type(self, mock_session_cls, mock_cfg):
         """A sync conflict names its queued incumbent without calling it running."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -1492,17 +1442,12 @@ class TestNSODeviceActionView(ViewTestBase):
         self.assertEqual(data["job_id"], 3)
         self.assertEqual(data["job_type"], "sync")
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_conflict_incumbent_fetch_failure_falls_back(self, mock_session_cls, mock_cfg):
         """S5a C: the incumbent-type lookup is best-effort — a failed get_job still returns
         an honest generic conflict (job_type null), never a 500."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -1535,15 +1480,10 @@ class TestNSODeviceActionView(ViewTestBase):
         self.assertEqual(data["message"], "A job is already queued for this device. (Job ID: 3)")
         self.assertIsNone(data["job_type"])
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_conflict_with_non_object_detail_still_returns_conflict(self, mock_session_cls, mock_cfg):
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
         mock_cfg.return_value = {
             "url": "http://adapter",
             "token": "tok",
@@ -1582,7 +1522,7 @@ class TestNSODeviceActionView(ViewTestBase):
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_conflict_does_not_reflect_an_invalid_job_id(self, mock_session_cls, mock_cfg):
         supplied = "Traceback: private job path"
-        mirror_update(self.mgmt, adapter_device_id=10)
+        mark_link_served(self.mgmt, adapter_device_id=10)
         mock_cfg.return_value = {
             "url": "http://adapter",
             "token": "tok",
@@ -1614,7 +1554,7 @@ class TestNSODeviceActionView(ViewTestBase):
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_conflict_does_not_reflect_an_invalid_job_type(self, mock_session_cls, mock_cfg):
         supplied = "private_adapter_job"
-        mirror_update(self.mgmt, adapter_device_id=10)
+        mark_link_served(self.mgmt, adapter_device_id=10)
         mock_cfg.return_value = {
             "url": "http://adapter",
             "token": "tok",
@@ -1643,9 +1583,7 @@ class TestNSODeviceActionView(ViewTestBase):
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_sync_success_no_job_id(self, mock_session_cls, mock_cfg):
         """Non-AJAX POST sync with no job_id in response shows generic success message."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -1662,16 +1600,11 @@ class TestNSODeviceActionView(ViewTestBase):
         response = self.client.post(url)
         self.assertEqual(response.status_code, 302)
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_adapter_error_non_ajax(self, mock_session_cls, mock_cfg):
         """Non-AJAX non-conflict AdapterError shows error message and redirects."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -1692,18 +1625,13 @@ class TestNSODeviceActionView(ViewTestBase):
         response = self.client.post(url)
         self.assertEqual(response.status_code, 302)
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_sync_conflict_non_ajax_uses_queued_wording(self, mock_session_cls, mock_cfg):
         """A non-AJAX sync conflict redirects with truthful queued wording."""
         from django.contrib.messages import get_messages
 
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -1736,16 +1664,11 @@ class TestNSODeviceActionView(ViewTestBase):
             ["Another job is already queued: sync. (Job ID: 3)"],
         )
 
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
-
     @patch("netbox_nso_plugin.adapter_client._resolve_config")
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
     def test_post_adapter_error_ajax(self, mock_session_cls, mock_cfg):
         """AJAX POST returns 502 error JSON on adapter failure."""
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 10
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=10)
 
         mock_cfg.return_value = {
             "url": "http://adapter",
@@ -1764,9 +1687,6 @@ class TestNSODeviceActionView(ViewTestBase):
         url = reverse("plugins:netbox_nso_plugin:nsodevicemanagement_action", args=[mgmt.pk, "sync"])
         response = self.client.post(url, HTTP_X_REQUESTED_WITH="XMLHttpRequest")
         self.assertEqual(response.status_code, 502)
-
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
 
 
 # ── Refresh compliance view ──────────────────────────────────────────────────────
@@ -2152,7 +2072,7 @@ class TestNSOInterfaceStateDeleteView(ViewTestBase):
     """The plugin delete endpoint executes the overlay removal as an own write."""
 
     def test_delete_uses_exact_writer_and_pushes_reduced_snapshot(self):
-        mirror_update(self.mgmt, adapter_device_id=42)
+        mark_link_served(self.mgmt, adapter_device_id=42)
         content_bulk_update(self.iface_state, status="accepted", accepted_at=datetime.now(UTC))
         url = reverse("plugins:netbox_nso_plugin:nsointerfacestate_delete", args=[self.iface_state.pk])
 
@@ -2166,7 +2086,7 @@ class TestNSOInterfaceStateDeleteView(ViewTestBase):
         self.assertEqual(mock_put.call_args.args[1], [])
 
     def test_delete_foreign_row_uses_mirror_writer_without_push(self):
-        mirror_update(self.mgmt, adapter_device_id=42)
+        mark_link_served(self.mgmt, adapter_device_id=42)
         content_bulk_update(self.iface_state, status="imported", accepted_at=None)
         url = reverse("plugins:netbox_nso_plugin:nsointerfacestate_delete", args=[self.iface_state.pk])
 
@@ -2205,11 +2125,11 @@ class TestNSOInterfaceEditFieldView(ViewTestBase):
     """Tests for NSOInterfaceEditFieldView (inline edit of description/enabled from the tab)."""
 
     def _make_managed(self):
-        """Put the fixture device under management for description+enabled with an adapter id."""
-        self.mgmt.adapter_device_id = 42
+        """Put the fixture device under management for description+enabled with a served adapter link."""
         self.mgmt.manage_description = True
         self.mgmt.manage_enabled = True
-        self.mgmt.save(update_fields=["adapter_device_id", "manage_description", "manage_enabled"])
+        self.mgmt.save(update_fields=["manage_description", "manage_enabled"])
+        mark_link_served(self.mgmt, adapter_device_id=42)
 
     def test_edit_description_promotes_and_pushes(self):
         """Inline-editing description writes the interface and fires Decision-G (owns + pushes)."""
@@ -2455,15 +2375,13 @@ class TestNSOApplyPreviewView(ViewTestBase):
     def test_preview_forwards_outformat_to_adapter_and_echoes_it(self):
         """?outformat=cli threads to the adapter apply-diff (NSO's NED-uniform +/- tree
         diff for the preview's diff-u panel) and is echoed so the JS picks the renderer."""
-        self.mgmt.adapter_device_id = 77
-        self.mgmt.save()
+        mark_link_served(self.mgmt, adapter_device_id=77)
         data = self._get_diff_preview({"device_intent": "+ isis bfd"}, outformat="cli")
         self.assertEqual(data["outformat"], "cli")
         self.assertEqual(data["device_diff"], {"device_intent": "+ isis bfd"})
 
     def test_preview_invalid_outformat_falls_back_to_native(self):
-        self.mgmt.adapter_device_id = 78
-        self.mgmt.save()
+        mark_link_served(self.mgmt, adapter_device_id=78)
         data = self._get_diff_preview({}, outformat="bogus")
         self.assertEqual(data["outformat"], "native")
 
@@ -2474,8 +2392,7 @@ class TestNSOApplyPreviewView(ViewTestBase):
         confirm modal. When the dry-run THREW, both read the failure as reassurance. So the
         preview must say which case it is.
         """
-        self.mgmt.adapter_device_id = 79
-        self.mgmt.save()
+        mark_link_served(self.mgmt, adapter_device_id=79)
         failed = self._get_diff_preview({}, error=requests.ConnectionError("external boundary unavailable"))
         self.assertEqual(failed["device_diff"], {})
         self.assertFalse(failed["diff_available"], "a dry-run that threw must not read as an empty diff")
@@ -2488,8 +2405,7 @@ class TestNSOApplyPreviewView(ViewTestBase):
     def test_nonready_preview_cannot_claim_nothing_pending(self):
         from .test_refusal_result import refused_bgp_result
 
-        self.mgmt.adapter_device_id = 79
-        self.mgmt.save(update_fields=("adapter_device_id",))
+        mark_link_served(self.mgmt, adapter_device_id=79)
         content_bulk_update(self.iface_state, status="in_sync", nso_value="")
         for status in ("refused", "unavailable", "error"):
             with self.subTest(status=status):
@@ -2776,8 +2692,7 @@ class TestNSOApplyPreviewView(ViewTestBase):
             route_map="RM-CONN",
             status="in_sync",  # accepted-as-matching (brownfield adoption), never yet applied
         )
-        self.mgmt.adapter_device_id = 79
-        self.mgmt.save()
+        mark_link_served(self.mgmt, adapter_device_id=79)
         data = self._get_diff_preview({"device_intent": "+ redistribute connected route-map RM-CONN"}, outformat="cli")
         self.assertEqual(data["total"], 0)  # nothing itemised — the row reads as settled
         self.assertFalse(data["nothing_pending"])  # but the transaction is real → confirm
@@ -2786,8 +2701,7 @@ class TestNSOApplyPreviewView(ViewTestBase):
         """No pending rows AND an empty dry-run diff → genuinely nothing to commit, the
         Apply button may proceed without the confirm modal (unchanged fast path)."""
         content_bulk_update(self.iface_state, status="in_sync", nso_value="")
-        self.mgmt.adapter_device_id = 80
-        self.mgmt.save()
+        mark_link_served(self.mgmt, adapter_device_id=80)
         data = self._get_diff_preview({})
         self.assertEqual(data["total"], 0)
         self.assertTrue(data["nothing_pending"])
@@ -3184,7 +3098,6 @@ class TestDeviceNSOTabView(ViewTestBase):
     def _render_tab_with_scopes(self, **scopes):
         """Set the given scope flags on the fixture mgmt, render the tab, return the mocks."""
         mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 15
         for field in (
             "manage_interfaces",
             "manage_routing",
@@ -3198,6 +3111,7 @@ class TestDeviceNSOTabView(ViewTestBase):
         ):
             setattr(mgmt, field, scopes.get(field, False))
         mgmt.save()
+        mark_link_served(mgmt, adapter_device_id=15)
 
         stack, mocks = self._patch_all_getters()
         with stack:
@@ -3270,11 +3184,8 @@ class TestDeviceNSOTabView(ViewTestBase):
         (This 'partial' is the device-level last_sync_status — distinct from the
         intent split-brain 'partial' badge covered above.)
         """
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 15
-        mgmt.last_sync_status = ""
-        mgmt.degraded_surfaces = None
-        mgmt.save()
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=15)
+        mirror_update(mgmt, last_sync_status="", degraded_surfaces=None)
 
         stack, mocks = self._patch_all_getters()
         # The identity fields are load-bearing: the tab mirrors this payload onto the row, and
@@ -3284,6 +3195,7 @@ class TestDeviceNSOTabView(ViewTestBase):
             "nso_instance": self.nso_instance.adapter_instance_id,
             "nso_device_name": mgmt.nso_device_name,
             "netbox_device_id": self.device.pk,
+            "source_epoch": 1,
             "last_sync_at": "2025-06-01T10:00:00Z",
             "last_sync_status": "partial",
             "degraded_surfaces": ["bgp", "ospf"],
@@ -3361,7 +3273,6 @@ class TestDeviceNSOTabView(ViewTestBase):
     def _load_category(self, key, **scopes):
         """Set scopes, GET the lazy category endpoint for *key*, return the getter mocks."""
         mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 15
         for field in (
             "manage_interfaces",
             "manage_routing",
@@ -3375,6 +3286,7 @@ class TestDeviceNSOTabView(ViewTestBase):
         ):
             setattr(mgmt, field, scopes.get(field, False))
         mgmt.save()
+        mark_link_served(mgmt, adapter_device_id=15)
 
         stack, mocks = self._patch_all_getters()
         with stack:
@@ -4246,9 +4158,7 @@ class TestInterfaceIntentDelivery(ViewTestBase):
 
         content_bulk_update(self.iface_state, status="accepted")
         self.addCleanup(content_bulk_update, self.iface_state, status="changed")
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 20
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=20)
         self.addCleanup(mirror_update, mgmt, adapter_device_id=None)
 
         mock_cfg.return_value = {
@@ -4289,11 +4199,11 @@ class TestInterfaceIntentDelivery(ViewTestBase):
             nso_value="true",
         )
         mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 21
         # This case owns the `enabled` attribute, so its anchor is enabled here rather than
         # in the shared fixture, where it would adopt one on every interface.
         mgmt.manage_enabled = True
-        mgmt.save(update_fields=["adapter_device_id", "manage_enabled"])
+        mgmt.save(update_fields=["manage_enabled"])
+        mark_link_served(mgmt, adapter_device_id=21)
         self.addCleanup(mirror_update, mgmt, adapter_device_id=None)
 
         mock_cfg.return_value = {
@@ -4340,9 +4250,7 @@ class TestInterfaceIntentDelivery(ViewTestBase):
         NSODeviceManagement.objects.filter(pk=self.mgmt.pk).update(manage_enabled=False)
         NSOInterfaceState.objects.filter(pk=unknown_state.pk).update(attribute="mtu")  # Model foreign identity drift.
         unknown_state.refresh_from_db()
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 22
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=22)
         self.addCleanup(mirror_update, mgmt, adapter_device_id=None)
 
         mock_cfg.return_value = {
@@ -4378,9 +4286,7 @@ class TestInterfaceIntentDelivery(ViewTestBase):
         from netbox_nso_plugin.models import NSOIntentOutboxEntry
 
         self.addCleanup(content_bulk_update, self.iface_state, status="changed")
-        mgmt = NSODeviceManagement.objects.get(pk=self.mgmt.pk)
-        mgmt.adapter_device_id = 23
-        mgmt.save(update_fields=["adapter_device_id"])
+        mgmt = mark_link_served(NSODeviceManagement.objects.get(pk=self.mgmt.pk), adapter_device_id=23)
         self.addCleanup(mirror_update, mgmt, adapter_device_id=None)
 
         session = make_session()
@@ -4415,8 +4321,6 @@ class TestInterfaceIntentDelivery(ViewTestBase):
         assert session.request.called, "the test did not reach the transport failure"
         mgmt.refresh_from_db()
         assert "interface" in (mgmt.intent_push_errors or {}), "the failed send was recorded as complete"
-        mgmt.adapter_device_id = None
-        mgmt.save(update_fields=["adapter_device_id"])
         content_bulk_update(self.iface_state, status="changed")
 
 
@@ -6368,7 +6272,7 @@ class TestOverlayFieldEditView(ViewTestBase):
             redistribution=redistribution,
             status="accepted",
         )
-        mirror_update(self.mgmt, adapter_device_id=321)
+        mark_link_served(self.mgmt, adapter_device_id=321)
 
         candidate = copy(row)
         candidate.object_name = "RM-INLINE-NEW"
@@ -7513,126 +7417,6 @@ class TestNSOAreaTabs(ViewTestBase):
             self.assertNotIn('class="nav nav-tabs mb-3" role="tablist"', html)
 
 
-class TestNSOAdapterLinkRetryView(ViewTestBase):
-    """The retry-link action re-fires sync_scope_to_adapter (via a re-save) so an operator can
-    recover a device that failed to onboard/link to the adapter, and refreshes adapter_link_error
-    for the tab banner. Exercises the real request -> view -> signal -> row update."""
-
-    _MOD = "netbox_nso_plugin.adapter_client"
-
-    def _url(self):
-        return reverse("plugins:netbox_nso_plugin:nsodevicemanagement_link_retry", args=[self.mgmt.pk])
-
-    def test_retry_success_clears_error_and_links(self):
-        from django.contrib.messages import get_messages
-
-        mirror_update(
-            self.mgmt,
-            adapter_device_id=None,
-            adapter_link_error="prior fail",
-            onboard_status="",
-        )
-        with (
-            patch(f"{self._MOD}.onboard_device", return_value={"id": 321}),
-            patch(f"{self._MOD}.set_scope", return_value={}),
-            patch(f"{self._MOD}.sync_notify", return_value=None),
-            # the link retry pushes via transaction.on_commit — TestCase rolls back
-            self.captureOnCommitCallbacks(execute=True),
-        ):
-            resp = self.client.post(self._url())
-        self.assertEqual(resp.status_code, 302)  # redirect to the NSO tab
-        self.assertEqual(
-            [str(message) for message in get_messages(resp.wsgi_request)], ["Device linked to the adapter."]
-        )
-        self.mgmt.refresh_from_db()
-        self.assertEqual(self.mgmt.adapter_link_error, "")  # cleared on success
-        self.assertEqual(self.mgmt.adapter_device_id, 321)  # now linked
-
-    def test_retry_relinks_a_device_the_adapter_no_longer_knows(self):
-        """A dead adapter_device_id is re-onboarded by the retry, not just re-reported.
-
-        The adapter's device row can vanish under a live management row (a provision that
-        rolled back, a manual delete, a restored DB). The link path then skips onboarding —
-        the id is set, so ``created or adapter_device_id is None`` is False — and every scope
-        push 404s against the dead id, so the banner's own Retry button could never heal it.
-        """
-        mirror_update(
-            self.mgmt,
-            adapter_device_id=196,
-            adapter_link_error="Device not found",
-            onboard_status="",
-        )
-        scope_calls = []
-
-        def fake_set_scope(adapter_device_id, *args, **kwargs):
-            scope_calls.append(adapter_device_id)
-            if adapter_device_id == 196:
-                raise AdapterError("Device not found", code="not_found")
-            return {}
-
-        with (
-            patch(f"{self._MOD}.onboard_device", return_value={"id": 700}),
-            patch(f"{self._MOD}.set_scope", side_effect=fake_set_scope),
-            patch(f"{self._MOD}.sync_notify", return_value=None),
-            self.captureOnCommitCallbacks(execute=True),
-        ):
-            resp = self.client.post(self._url())
-
-        self.assertEqual(resp.status_code, 302)
-        self.mgmt.refresh_from_db()
-        self.assertEqual(self.mgmt.adapter_device_id, 700)  # re-onboarded onto a live row
-        self.assertEqual(self.mgmt.adapter_link_error, "")  # healed, banner goes away
-        self.assertEqual(scope_calls, [196, 700])  # dead id tried, then the fresh one
-
-    def test_retry_does_not_reonboard_on_a_transient_scope_failure(self):
-        """Only a not-found scope push means the id is dead — an outage must not re-onboard.
-
-        Re-onboarding on any error would mint a second adapter device row for a device that
-        already has a live one every time the adapter was briefly unreachable.
-        """
-        mirror_update(
-            self.mgmt,
-            adapter_device_id=196,
-            adapter_link_error="",
-            onboard_status="",
-        )
-        with (
-            patch(f"{self._MOD}.onboard_device") as onboard,
-            patch(f"{self._MOD}.set_scope", side_effect=AdapterError("adapter down", code="nso_unreachable")),
-            self.captureOnCommitCallbacks(execute=True),
-        ):
-            resp = self.client.post(self._url())
-
-        self.assertEqual(resp.status_code, 302)
-        onboard.assert_not_called()
-        self.mgmt.refresh_from_db()
-        self.assertEqual(self.mgmt.adapter_device_id, 196)  # mapping left alone
-        self.assertEqual(self.mgmt.adapter_link_error, "The NSO adapter request failed. See the server log.")
-
-    def test_retry_failure_refreshes_error(self):
-        from django.contrib.messages import get_messages
-
-        mirror_update(
-            self.mgmt,
-            adapter_device_id=None,
-            adapter_link_error="",
-            onboard_status="",
-        )
-        with (
-            patch(f"{self._MOD}.onboard_device", side_effect=AdapterError("still down", code="nso_unreachable")),
-            self.captureOnCommitCallbacks(execute=True),  # deferred push records the error
-        ):
-            resp = self.client.post(self._url())
-        self.assertEqual(resp.status_code, 302)
-        self.assertEqual(
-            [str(message) for message in get_messages(resp.wsgi_request)],
-            ["Still couldn't link this device to the adapter: The NSO adapter request failed. See the server log."],
-        )
-        self.mgmt.refresh_from_db()
-        self.assertEqual(self.mgmt.adapter_link_error, "The NSO adapter request failed. See the server log.")
-        self.assertIsNone(self.mgmt.adapter_device_id)  # still unlinked
-
-
 class TestNSOIntentResyncView(ViewTestBase):
     def test_unexpected_failure_uses_a_fixed_public_message(self):
         from django.contrib.messages import get_messages
@@ -8055,8 +7839,7 @@ class TestUnlinkedReconcileOnExpandCategories(ViewTestBase):
     def test_adapter_error_still_renders_persisted_rows(self):
         """Adapter down on a LINKED device is the same bug: the error banner must not
         come with a false 'nothing configured' underneath it."""
-        self.mgmt.adapter_device_id = 4242
-        self.mgmt.save()
+        mark_link_served(self.mgmt, adapter_device_id=4242)
 
         with patch(
             "netbox_nso_plugin.adapter_client.get_logging_config",

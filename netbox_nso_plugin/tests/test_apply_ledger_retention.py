@@ -452,6 +452,7 @@ class TestApplyLedgerRetention(_CascadeFlushMixin, TransactionTestCase):
         removable, _execution = self.history(days=33)
         _device, other = make_managed("ledger-retention-1768", 1768, index=2)
         other.refresh_from_db()
+        self.adapter.store.add_device(nso_instance="placeholder", nso_device_name="placeholder-2", device_id=1768)
         later, _execution = self.history(days=32, management=other)
         real = adapter_client.get_settlement_feed
 

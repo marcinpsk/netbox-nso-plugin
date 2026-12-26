@@ -822,7 +822,7 @@ def _vlan_repoint_plan(old_vlan, target_vlan, *, grant):  # noqa: C901
             fields = tuple(fields)
             saves.append(planned_save(candidate, update_fields=fields))
             save_operations.append((candidate, fields))
-        if was_owned and rendered_name_changed and source.management.adapter_device_id is not None:
+        if was_owned and rendered_name_changed:
             push_targets.add((source.management.device_id, "vlan"))
 
     plan = RendererMutationPlan.build(

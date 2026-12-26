@@ -9,7 +9,7 @@ import math
 
 from django.core.management.base import BaseCommand, CommandError
 
-from netbox_nso_plugin import adapter_client, delivery, drain, outbox
+from netbox_nso_plugin import adapter_client, delivery, drain, link_runner, outbox
 from netbox_nso_plugin.deployment import gate_bypass, gate_recovery_guidance, quiesce, report_replaced_gate, resume
 from netbox_nso_plugin.restore import advance_static_route_pk
 
@@ -124,6 +124,10 @@ class Command(BaseCommand):
                 _advance_push_seq_to(max_push_seq)
             if max_route_id is not None:
                 advance_static_route_pk(max_route_id)
+            # Move the link sequence above the adapter fence and fence every row before the gate opens (#1930).
+            link_runner.advance_link_seq(adapter_client.get_link_fence())
+            fenced = link_runner.fence_restored_links()
+            self.stdout.write(f"Link: {fenced} management row(s) owe a fenced link")
             drain.clear_acknowledged_lineage()
 
             states = list(NSOIntentOutboxState.objects.filter(push_seq__isnull=False).order_by("device_id", "scope"))

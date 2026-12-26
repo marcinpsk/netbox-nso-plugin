@@ -155,7 +155,7 @@ class TestAdoptIncarnationAllowList(TestCase):
             ]
         )
 
-        _adopt_incarnation(mgmt, "inc-new", timezone.now())
+        _adopt_incarnation(mgmt, "inc-new", timezone.now(), None)
 
         mgmt.refresh_from_db()
         assert mgmt.adapter_incarnation == "inc-new"

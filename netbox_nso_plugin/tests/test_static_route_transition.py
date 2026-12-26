@@ -21,13 +21,21 @@ from django.urls import reverse
 from netbox_nso_plugin import adapter_client as _adapter_client
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
+from ._link_case import mark_link_served
 from ._outbox_case import trust_scope
-from ._static_route_case import PUT, _fixtures, _make_device, _make_mgmt, _own, _route
+from ._static_route_case import PUT, _fixtures, _make_device, _own, _route
+from ._static_route_case import _make_mgmt as _make_unlinked_mgmt
 from .mixins import IntentPushDeliveryMixin, IntentPushResetMixin, _CascadeFlushMixin
 from .strict_writer import assert_each_operation_consumed_once, strict_writer_harness
 
 #: Captured at import, before any test can patch it — see ``_assert_put_patch_did_not_leak``.
 _REAL_PUT = _adapter_client.put_static_route_intent
+
+
+def _make_mgmt(device, tag: str, adapter_device_id: int):
+    """Create a management row whose adapter link is served."""
+    management = _make_unlinked_mgmt(device, tag, adapter_device_id)
+    return mark_link_served(management, adapter_device_id=adapter_device_id, source_epoch=None)
 
 
 class TestStaticRouteContentTransition(IntentPushDeliveryMixin, TestCase):

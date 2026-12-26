@@ -18,6 +18,7 @@ from unittest.mock import patch
 from dcim.models import Device, DeviceRole, DeviceType, Manufacturer, Site
 from django.test import SimpleTestCase, TestCase
 
+from ._link_case import mark_link_served
 from ._outbox_case import trust_scope
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin
@@ -148,6 +149,7 @@ def _fixture(tag: str, adapter_device_id: int):
     mgmt = NSODeviceManagement.objects.create(
         device=device, nso_instance=inst, nso_device_name=f"nso-dr-{tag}", adapter_device_id=adapter_device_id
     )
+    mark_link_served(mgmt, source_epoch=None)
     return device, mgmt
 
 
@@ -330,7 +332,7 @@ class TestDeliverySuccessHooks(IntentPushResetMixin, TestCase):
         )
 
         with self.assertLogs("netbox_nso_plugin.signals", level="ERROR"):
-            answer = send(rendered, rendered.payload)
+            answer = send(rendered, rendered.payload, link_control_seq=mgmt.link_control_seq)
 
         assert answer == response
         mgmt.refresh_from_db()

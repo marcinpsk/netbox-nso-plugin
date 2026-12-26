@@ -577,12 +577,15 @@ class TestBothRevocationArrivalOrdersStayRecoverable(_ActivationCase):
         newer = max(receipt["push_seq"] for receipt in self.adapter.receipts.values()) + 2
         config, session = self.adapter.patches()
         with config, session:
-            delivery.send(rendered, rendered.payload, push_seq=newer, deletions=[])
+            delivery.send(
+                rendered, rendered.payload, push_seq=newer, deletions=[], link_control_seq=self.mgmt.link_control_seq
+            )
             try:
                 delivery.send(
                     rendered,
                     [],
                     push_seq=newer - 1,
+                    link_control_seq=self.mgmt.link_control_seq,
                     deletions=[
                         {
                             "op": "delete",
@@ -652,8 +655,6 @@ class TestOffboardedAuthorityReResolvesTheAdapterDevice(_ActivationCase):
     adapter_device_id = 7973
 
     def test_offboard_and_reonboard_preserve_and_deliver_the_deletion(self):
-        from unittest.mock import patch
-
         from netbox_nso_plugin import drain
 
         route = own_route(self.mgmt, "198.18.1.128/28", "198.18.1.129")
@@ -661,8 +662,7 @@ class TestOffboardedAuthorityReResolvesTheAdapterDevice(_ActivationCase):
         self.unown(route)
         pending = [row.pk for row in entries(self.device, "static_route", unconsumed=True)]
 
-        with patch("netbox_nso_plugin.adapter_client.delete_device"):
-            self.mgmt.delete()
+        self.mgmt.delete()
         assert [row.pk for row in entries(self.device, "static_route", unconsumed=True)] == pending
 
         replacement = make_mgmt(self.device, "offboard-new", 7974)

@@ -103,6 +103,8 @@ class SettlementStore:
         self._next_seq: dict[int, int] = {}
         self._next_id = 0
         self._next_device_id = 0
+        #: the highest link sequence a bind or retirement carried (the link fence a restore reads)
+        self.max_link_seq = 0
 
     def deployment_evidence(self, device_id, requested):
         """An empty store has no durable manual admission or automatic head."""
@@ -130,9 +132,60 @@ class SettlementStore:
             "nso_device_name": nso_device_name,
             "netbox_device_id": netbox_device_id,
             "source_epoch": 1,
+            "control": None,
+            "control_link_seq": 0,
+            "link_key": None,
         }
         self.devices[device_id] = row
         return row
+
+    def bind(self, netbox_device_id: int, body: dict, seq: int) -> dict:
+        """Bind a NetBox device as the adapter's link does: by owner, else adopt or create by identity."""
+        self.requests.append(("PUT", f"/api/v1/netbox-devices/{netbox_device_id}/link"))
+        self.max_link_seq = max(self.max_link_seq, seq)
+        identity = (body["identity"]["nso_instance"], body["identity"]["nso_device_name"])
+        owned = [row for row in self.devices.values() if row["netbox_device_id"] == netbox_device_id]
+        named = [row for row in self.devices.values() if (row["nso_instance"], row["nso_device_name"]) == identity]
+        created = False
+        if owned:
+            row = owned[0]
+        elif named and named[0]["netbox_device_id"] is None:
+            row = named[0]
+            row["netbox_device_id"] = netbox_device_id
+            created = True
+        else:
+            row = self.add_device(
+                nso_instance=identity[0], nso_device_name=identity[1], netbox_device_id=netbox_device_id
+            )
+            created = True
+        identity_changed = (row["nso_instance"], row["nso_device_name"]) != identity
+        if identity_changed:
+            row["nso_instance"], row["nso_device_name"] = identity
+            row["source_epoch"] += 1
+        if created or identity_changed or row.get("control") != body["control"]:
+            row["control_link_seq"] = seq
+        row["control"] = body["control"]
+        row["link_key"] = {"kind": "management", "management_key": body["management_key"]}
+        return {
+            "device_id": row["id"],
+            "source_epoch": row["source_epoch"],
+            "link_seq": seq,
+            "control_link_seq": row["control_link_seq"],
+            "created": created,
+            "rebound": row["id"] != body["expected_device_id"],
+            "identity_changed": identity_changed,
+            "sync_job_id": 1,
+        }
+
+    def retire(self, netbox_device_id: int, body: dict, seq: int) -> dict:
+        """Retire the device of a NetBox device when the key that holds it is expected."""
+        self.requests.append(("DELETE", f"/api/v1/netbox-devices/{netbox_device_id}/link"))
+        self.max_link_seq = max(self.max_link_seq, seq)
+        owned = [row for row in self.devices.values() if row["netbox_device_id"] == netbox_device_id]
+        if owned and owned[0].get("link_key") in body["expected_keys"]:
+            del self.devices[owned[0]["id"]]
+            return {"outcome": "retired", "device_id": owned[0]["id"], "link_seq": seq}
+        return {"outcome": "superseded", "device_id": None, "link_seq": seq}
 
     def _job(self, device_id: int, *, settle_seq, status, results, job_type, extra=None):
         self._next_id += 1
@@ -310,20 +363,6 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, deployment_wire(store.deployment_evidence(device_id, requested)))
             return
 
-        if parsed.path == "/api/v1/devices":
-            body = self._body()
-            row = store.add_device(
-                nso_instance=body.get("nso_instance"),
-                nso_device_name=body.get("nso_device_name"),
-                netbox_device_id=body.get("netbox_device_id"),
-            )
-            self._send(201, row)
-            return
-
-        if parsed.path.endswith("/sync-notify"):
-            self._send(200, {"job_id": "notify-1"})
-            return
-
         # Drain the body so an unexpected POST cannot corrupt the next request on this connection.
         self._drain()
         self._send(404, {"error": {"code": "not_found", "message": f"unexpected request {self.path}"}})
@@ -333,12 +372,9 @@ class _Handler(BaseHTTPRequestHandler):
         store = self._store
         raw = self._drain()
 
-        if parsed.path.endswith("/scope"):
-            device_id = self._device_id_from_path(parsed)
-            if device_id not in store.devices:
-                self._send(404, {"error": {"code": "not_found", "message": "Device not found"}})
-                return
-            self._send(200, {"ok": True})
+        if parsed.path.startswith("/api/v1/netbox-devices/") and parsed.path.endswith("/link"):
+            netbox_device_id = int(parsed.path.split("/")[4])
+            self._send(200, store.bind(netbox_device_id, json.loads(raw), int(self.headers["X-Link-Seq"])))
             return
 
         if parsed.path.endswith("/static-route-intent"):
@@ -359,10 +395,24 @@ class _Handler(BaseHTTPRequestHandler):
 
         self._send(404, {"error": {"code": "not_found", "message": f"unexpected request {self.path}"}})
 
+    def do_DELETE(self):  # noqa: N802 (the BaseHTTPRequestHandler dispatch name)
+        parsed = urlparse(self.path)
+        store = self._store
+        raw = self._drain()
+        if parsed.path.startswith("/api/v1/netbox-devices/") and parsed.path.endswith("/link"):
+            netbox_device_id = int(parsed.path.split("/")[4])
+            self._send(200, store.retire(netbox_device_id, json.loads(raw), int(self.headers["X-Link-Seq"])))
+            return
+        self._send(404, {"error": {"code": "not_found", "message": f"unexpected request {self.path}"}})
+
     def do_GET(self):  # noqa: N802 — BaseHTTPRequestHandler's dispatch name
         parsed = urlparse(self.path)
         query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
         store = self._store
+
+        if parsed.path == "/api/v1/netbox-devices/link-fence":
+            self._send(200, {"max_link_seq": store.max_link_seq})
+            return
 
         if parsed.path == "/api/v1/devices":
             store.devices_arrivals += 1

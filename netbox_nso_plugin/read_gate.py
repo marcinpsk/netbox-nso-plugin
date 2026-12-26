@@ -621,8 +621,12 @@ def _save_management_mirror(instance, update_fields) -> None:
         locked.save(update_fields=fields)
 
 
-def _adopt_incarnation(m, inc: str, born) -> None:
+def _adopt_incarnation(m, inc: str, born, source_epoch) -> None:
     """Adopt *inc* and RESET every family row for this management (→ unknown).
+
+    A replaced incarnation, or a first one whose *source_epoch* differs from the epoch a served
+    link recorded, arms the source fence and requests a link: the read waits until a link
+    confirms the binding in this store (#1930).
 
     Blanked rows are OLD overlay data with no read-state behind them — they must
     not render healthy, so when any exist the adoption RETARGETS the pending
@@ -640,12 +644,16 @@ def _adopt_incarnation(m, inc: str, born) -> None:
         **_RESET_FIELDS,
         publication_sequence=F("publication_sequence") + 1,
     )
+    revalidate = bool(m.adapter_incarnation) or (
+        m.adapter_source_epoch is not None and source_epoch != m.adapter_source_epoch
+    )
     m.adapter_incarnation = inc
     m.adapter_incarnation_born = born
-    # Source epochs are monotonic only within one adapter-store incarnation.
-    # Keep awareness sticky, but let the new incarnation establish a new floor.
-    m.adapter_source_epoch = None
-    m.reset_pending_source_epoch = None
+    if revalidate:
+        # Source epochs are monotonic only within one store incarnation: the next served link sets the floor.
+        m.adapter_source_epoch = None
+        m.reset_pending_source_epoch = None
+        m.source_rekey_pending = True
     if (
         m.reset_pending_born is None
         or born > m.reset_pending_born
@@ -658,10 +666,15 @@ def _adopt_incarnation(m, inc: str, born) -> None:
             m.reset_pending_incarnation = ""
             m.reset_pending_born = None
             m.reset_conflict_born = None
+    from .link_runner import request_link
     from .sync_cache import invalidate_delivery_baselines
 
     invalidate_delivery_baselines(m.device_id)
-    _save_management_mirror(m, [*_MARKER_FIELDS, "adapter_source_epoch", "reset_pending_source_epoch"])
+    _save_management_mirror(
+        m, [*_MARKER_FIELDS, "adapter_source_epoch", "reset_pending_source_epoch", "source_rekey_pending"]
+    )
+    if revalidate:
+        request_link(m.pk)
 
 
 def _maybe_clear_reset_marker(m) -> bool:
@@ -746,6 +759,39 @@ def _warn_unproven_payload_revision(device_id: int, family: str, payload_revisio
         )
 
 
+def _consider_incarnation(m, row, inc: str, born, read_state: dict) -> _Decision | None:
+    """Adopt a newer store incarnation, or return the skip decision for an unadoptable one."""
+    # Equal born with another UUID than the PENDING pair is the ambiguity of the adopted pair (codex B5-R2-2):
+    # adopting it would materialize an ambiguous incarnation (the R15 algebra).
+    pending_collision = (
+        m.reset_pending_born is not None and born == m.reset_pending_born and inc != m.reset_pending_incarnation
+    )
+    adoptable = (
+        (m.adapter_incarnation == "" or (m.adapter_incarnation_born is not None and born > m.adapter_incarnation_born))
+        and (m.reset_conflict_born is None or born > m.reset_conflict_born)
+        and not pending_collision
+    )
+    if not adoptable:
+        # equal-born/different-UUID is a durable CONFLICT in every branch (R15-1)
+        if (
+            (
+                m.adapter_incarnation_born is not None
+                and born == m.adapter_incarnation_born
+                and inc != m.adapter_incarnation
+            )
+            or (m.reset_conflict_born is not None and born == m.reset_conflict_born)
+            or pending_collision
+        ):
+            _register_incarnation_observation(m, inc, born)
+            _save_management_mirror(m, _MARKER_FIELDS)
+        return _Decision(SKIPPED_STALE_ATTEMPT, False)
+    _adopt_incarnation(m, inc, born, read_state.get("source_epoch"))
+    row.refresh_from_db()
+    if m.source_rekey_pending:
+        return _Decision(SKIPPED_UNAVAILABLE, False)
+    return None
+
+
 def _gate_and_record(mgmt, family: str, read_state: dict | None, *, epoch) -> _Decision:
     """Run step-1 of the D5 protocol.
 
@@ -782,38 +828,9 @@ def _gate_and_record(mgmt, family: str, read_state: dict | None, *, epoch) -> _D
             # inconsistent per D3 → fail closed, write nothing
             return _Decision(SKIPPED_UNAVAILABLE, False)
 
-        if not (m.adapter_incarnation and inc == m.adapter_incarnation):
-            # Equal-born/different-UUID vs the PENDING pair is the same ambiguity as
-            # vs the adopted pair — adopting it would materialize an ambiguous
-            # incarnation (codex B5-R2-2, the R15 algebra).
-            pending_collision = (
-                m.reset_pending_born is not None and born == m.reset_pending_born and inc != m.reset_pending_incarnation
-            )
-            adoptable = (
-                (
-                    m.adapter_incarnation == ""
-                    or (m.adapter_incarnation_born is not None and born > m.adapter_incarnation_born)
-                )
-                and (m.reset_conflict_born is None or born > m.reset_conflict_born)
-                and not pending_collision
-            )
-            if not adoptable:
-                # equal-born/different-UUID is a durable CONFLICT in every branch (R15-1)
-                if (
-                    (
-                        m.adapter_incarnation_born is not None
-                        and born == m.adapter_incarnation_born
-                        and inc != m.adapter_incarnation
-                    )
-                    or (m.reset_conflict_born is not None and born == m.reset_conflict_born)
-                    or pending_collision
-                ):
-                    _register_incarnation_observation(m, inc, born)
-                    _save_management_mirror(m, _MARKER_FIELDS)
-                return _Decision(SKIPPED_STALE_ATTEMPT, False)
-            _adopt_incarnation(m, inc, born)
-            row.refresh_from_db()
-
+        new_incarnation = not (m.adapter_incarnation and inc == m.adapter_incarnation)
+        if new_incarnation and (decision := _consider_incarnation(m, row, inc, born, read_state)):
+            return decision
         source_epoch = read_state.get("source_epoch")
         if source_disposition := _adopt_source_epoch(m, row, source_epoch):
             return _Decision(source_disposition, False)

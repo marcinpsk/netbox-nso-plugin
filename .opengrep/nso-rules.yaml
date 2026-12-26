@@ -1412,3 +1412,145 @@ rules:
       - focus-metavariable: $STAMP
     paths:
       include: ["netbox_nso_plugin/provision_lifecycle.py", "netbox_nso_plugin/sync_cache.py"]
+
+  - id: nso-link-send-outside-runner
+    languages: [python]
+    severity: ERROR
+    message: Only link_runner sends a link or a retirement, under a claim and its write-time sequence (#1930).
+    pattern-either:
+      - pattern: $C.link_device(...)
+      - pattern: link_device(...)
+      - pattern: $C.unlink_device(...)
+      - pattern: unlink_device(...)
+    paths:
+      include: ["netbox_nso_plugin/**/*.py"]
+      exclude: ["**/tests/**", "netbox_nso_plugin/link_runner.py"]
+
+  - id: nso-link-record-outside-runner
+    languages: [python]
+    severity: ERROR
+    message: Only link_runner records a link outcome; a write elsewhere bypasses the claim token (#1930).
+    pattern-either:
+      - pattern: $X.link_served = $V
+      - pattern: $X.link_claim_token = $V
+      - pattern: $X.link_control_seq = $V
+      - pattern: $X.adapter_link_error = $V
+      - pattern: $Q.update(..., link_served=$V, ...)
+      - pattern: $Q.update(..., link_claim_token=$V, ...)
+      - pattern: $Q.update(..., link_control_seq=$V, ...)
+      - pattern: $Q.update(..., adapter_link_error=$V, ...)
+      - pattern: update_mirror_fields(..., adapter_link_error=$V, ...)
+      - pattern: $M.update_mirror_fields(..., adapter_link_error=$V, ...)
+      - pattern: update_mirror_fields(..., link_served=$V, ...)
+      - pattern: $M.update_mirror_fields(..., link_served=$V, ...)
+      - pattern: update_mirror_fields(..., link_claim_token=$V, ...)
+      - pattern: $M.update_mirror_fields(..., link_claim_token=$V, ...)
+      - pattern: update_mirror_fields(..., link_control_seq=$V, ...)
+      - pattern: $M.update_mirror_fields(..., link_control_seq=$V, ...)
+      - pattern: $X.adapter_device_id = $V
+      - pattern: update_mirror_fields(..., adapter_device_id=$V, ...)
+      - pattern: $M.update_mirror_fields(..., adapter_device_id=$V, ...)
+      - pattern: NSODeviceManagement.objects.filter(...).update(..., adapter_device_id=$V, ...)
+      - pattern: $MOD.NSODeviceManagement.objects.filter(...).update(..., adapter_device_id=$V, ...)
+    paths:
+      include: ["netbox_nso_plugin/**/*.py"]
+      exclude: ["**/tests/**", "netbox_nso_plugin/link_runner.py"]
+
+  - id: nso-link-request-direct-bump
+    languages: [python]
+    severity: ERROR
+    message: Ask for link work through link_runner.request_link, not with a direct counter write (#1930).
+    pattern-either:
+      - pattern: $Q.update(..., link_requested=$V, ...)
+      - pattern: $X.link_requested = $V
+    paths:
+      include: ["netbox_nso_plugin/**/*.py"]
+      exclude: ["**/tests/**", "netbox_nso_plugin/link_runner.py"]
+
+  - id: nso-divergence-link-request-unconditional
+    languages: [python]
+    severity: ERROR
+    message: >-
+      A divergence check reads a snapshot of the row. Request its link with link_runner.request_divergent_link,
+      which keeps a newer request and its backoff, not with request_link (#1930).
+    patterns:
+      - pattern-either:
+          - pattern: request_link(...)
+          - pattern: $C.request_link(...)
+      - pattern-either:
+          - pattern-inside: |
+              def $F(...):
+                  ...
+                  <... current_adapter_device(...) ...>
+                  ...
+          - pattern-inside: |
+              def $F(...):
+                  ...
+                  <... $M.current_adapter_device(...) ...>
+                  ...
+    paths:
+      include: ["netbox_nso_plugin/**/*.py"]
+      exclude: ["**/tests/**"]
+
+  - id: nso-bare-device-delete-outside-provision
+    languages: [python]
+    severity: ERROR
+    message: The bare-id adapter DELETE stays for provision cleanup only; retire a row's device through the link (#1930, #1937).
+    pattern-either:
+      - pattern: $C.delete_provisioned_device(...)
+      - pattern: delete_provisioned_device(...)
+    paths:
+      include: ["netbox_nso_plugin/**/*.py"]
+      exclude: ["**/tests/**", "netbox_nso_plugin/provision_lifecycle.py"]
+
+  - id: nso-render-whole-row-reload
+    languages: [python]
+    severity: ERROR
+    message: A page reloads a management row with refresh_if_same_source(), or names its fields, so that a row moved to another device or NSO source during the request does not reach the page.
+    pattern: $ROW.refresh_from_db()
+    paths:
+      include: ["netbox_nso_plugin/views.py", "netbox_nso_plugin/onboarding.py"]
+  - id: nso-link-attempt-unbounded-lock-wait
+    languages: [python]
+    severity: ERROR
+    message: An operator link attempt runs inside lock_waits_until(deadline), as Retry does, so that a held row lock cannot hold it past its attempt budget.
+    patterns:
+      - pattern-either:
+          - pattern: $RUNNER.request_link(...)
+          - pattern: $RUNNER.run_link(...)
+          - pattern: request_link(...)
+          - pattern: run_link(...)
+      - pattern-not-inside: |
+          with lock_waits_until(...):
+              ...
+      - pattern-not-inside: |
+          with $JOBS.lock_waits_until(...):
+              ...
+    paths:
+      include: ["netbox_nso_plugin/views.py", "netbox_nso_plugin/management/commands/*.py"]
+  - id: nso-rotation-skip-kept-at-each-skip
+    languages: [python]
+    severity: ERROR
+    message: A pass writes its rotation right after each skip, as drain.keep_skips does, so that the run's timeout recovery records a skip taken before the alarm.
+    patterns:
+      - pattern: $SKIPPED[$KEY] = $AT
+      - metavariable-regex:
+          metavariable: $SKIPPED
+          regex: ^skipped$
+      - pattern-inside: |
+          for $X in $ITER:
+              ...
+      - pattern-not-inside:
+          patterns:
+            - pattern-inside: |
+                $SKIPPED[$KEY] = $AT
+                $KEEP()
+            - metavariable-regex:
+                metavariable: $KEEP
+                regex: '^keep_skips$'
+      - pattern-not-inside: |
+          def $F(...):
+              $SKIPPED[$KEY] = $AT
+              ...
+    paths:
+      include: ["netbox_nso_plugin/*.py"]

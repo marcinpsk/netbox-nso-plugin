@@ -100,7 +100,7 @@ class NSOInstanceSerializer(NetBoxModelSerializer):
 
 
 class NSODeviceManagementSerializer(NetBoxModelSerializer):
-    """Serializer for NSODeviceManagement (the adapter reads this for scope reconciliation)."""
+    """Serializer for NSODeviceManagement. The adapter link, not this endpoint, carries control to the adapter."""
 
     managed_attributes = serializers.ListField(
         child=serializers.CharField(),
@@ -108,7 +108,7 @@ class NSODeviceManagementSerializer(NetBoxModelSerializer):
         help_text="Computed list of attribute names currently in scope (e.g. ['description', 'enabled']).",
     )
     primary_ip = serializers.SerializerMethodField(
-        help_text="Host string of the device's primary management IP (no prefix), or null. Drives failover.",
+        help_text="Host string of the device's primary management IP (no prefix), or null.",
     )
     oob_ip = serializers.SerializerMethodField(
         help_text="Host string of the device's out-of-band IP (no prefix), or null — the failover fallback.",
@@ -166,7 +166,6 @@ class NSODeviceManagementSerializer(NetBoxModelSerializer):
 class NSOInterfaceStateSerializer(RefusalDisplaySerializerMixin, NetBoxModelSerializer):
     """Serializer for NSOInterfaceState.
 
-    The adapter's scope reconciler reads the device-management endpoint.
     This endpoint exposes the per-interface intent status overlay so the
     adapter can mirror it back (decision L).
 

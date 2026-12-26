@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 from types import MappingProxyType
 from uuid import uuid4
@@ -164,6 +165,8 @@ def _observe_live_read_state(device, mgmt):
     from . import adapter_client as client
     from .adapter_client import AdapterError
     from .families import ALL_FAMILY_KEYS, FAMILIES_VERSION
+    from .jobs import lock_waits_until, skipped_on_lock_timeout
+    from .link_runner import DIVERGENT_REQUEST_LOCK_SECONDS
     from .read_gate import observe_aggregate
 
     try:
@@ -173,10 +176,19 @@ def _observe_live_read_state(device, mgmt):
         return [], None
     families = rs_doc.get("families") or {}
     try:
-        observe_aggregate(mgmt, families, epoch=mgmt.adapter_device_id)
+        # A page render waits for the row lock no longer than its link request does.
+        with (
+            skipped_on_lock_timeout(f"NSO tab skipped the read-state observation of management row {mgmt.pk}"),
+            lock_waits_until(time.monotonic() + DIVERGENT_REQUEST_LOCK_SECONDS),
+        ):
+            observe_aggregate(mgmt, families, epoch=mgmt.adapter_device_id)
     except Exception:  # noqa: BLE001 — the tab must never 500 on read-state bookkeeping
         logger.exception("read-state observation failed for device %s", device.pk)
-    mgmt.refresh_from_db()
+    try:
+        mgmt.refresh_if_same_source()
+    except type(mgmt).DoesNotExist:
+        # The row was deleted, moved, or rebound during this render: the page shows the state it read.
+        return [], None
     unknown = [{"family": f, "read_state": families[f]} for f in sorted(set(families) - set(ALL_FAMILY_KEYS))]
     mismatch = None
     served_version = rs_doc.get("families_version")
@@ -201,6 +213,23 @@ class NSOObjectJournalView(AuthorizedGenericView, ObjectJournalView):
 
 
 # ── Device NSO Tab (registered into dcim.Device detail) ──────────────────────
+
+
+def _serving_adapter_device(mgmt, adapter_device):
+    """Return *adapter_device* when it serves the row's link (a page render).
+
+    Otherwise request a link for a served row, which reloads the row so that the page shows the
+    pending link, and return None.
+    """
+    from . import link_runner
+    from .jobs import skipped_on_lock_timeout
+
+    owned = {mgmt.device_id: [adapter_device]} if adapter_device is not None else {}
+    current = link_runner.current_adapter_device(mgmt, owned)
+    if current is None and not (mgmt.link_owed or mgmt.onboard_status or mgmt.link_claim_token):
+        with skipped_on_lock_timeout(f"NSO tab skipped the link request of management row {mgmt.pk}"):
+            link_runner.request_divergent_link(mgmt)
+    return current
 
 
 @register_model_view(Device, name="nso", path="nso")
@@ -259,7 +288,8 @@ class DeviceNSOTabView(AuthorizedGenericView, generic.ObjectView):
 
             try:
                 adapter_device = client.get_device(mgmt.adapter_device_id)
-                refresh_sync_cache(mgmt, adapter_device)
+                if _serving_adapter_device(mgmt, adapter_device) is not None:
+                    refresh_sync_cache(mgmt, adapter_device)
                 # Mgmt-IP failover status (active address / last probe / OOB health) — None when
                 # the device has no failover row (no primary/OOB IPs pushed yet). Parse the ISO
                 # timestamps to datetimes so the template's |date filter can format them.
@@ -274,6 +304,8 @@ class DeviceNSOTabView(AuthorizedGenericView, generic.ObjectView):
                 adapter_error = public_error_message(exc)
                 adapter_error_code = exc.code
                 logger.debug("Adapter unavailable for device %s: %s", device.pk, exc)
+                if exc.code == "not_found":
+                    _serving_adapter_device(mgmt, None)
 
             # Capability transparency (I2): the device_capability matrix's unsupported/skipped
             # rows for this device's (ned, sw) — recorded reactively when a prior apply's intent
@@ -309,8 +341,11 @@ class DeviceNSOTabView(AuthorizedGenericView, generic.ObjectView):
             deletion_records = []
 
         stall = settlement_stall_projection(mgmt)
+        from .link_runner import link_state
+
         return {
             "mgmt": mgmt,
+            "link_status": link_state(mgmt) if mgmt is not None else None,
             "intend_outcomes": acquisition_outcomes(mgmt),
             "nso_categories": category_summaries(device, mgmt),
             "execution_summaries": execution_summaries(mgmt),
@@ -3661,8 +3696,8 @@ class NSODeviceActionView(AuthorizedView):
             messages.error(request, f"Unknown action: {action}")
             return redirect(mgmt.device.get_absolute_url())
 
-        if mgmt.adapter_device_id is None:
-            msg = "Device is not yet onboarded to the adapter."
+        if not mgmt.link_ready:
+            msg = _LINK_NOT_READY_MESSAGE
             if is_ajax:
                 return JsonResponse({"status": "error", "message": msg}, status=409)
             messages.warning(request, msg)
@@ -3762,42 +3797,100 @@ class NSOIntentResyncView(AuthorizedView):
         return redirect(_device_nso_tab_url(mgmt.device.pk))
 
 
-class NSOAdapterLinkRetryView(AuthorizedView):
-    """POST: retry linking a managed device to the adapter after a failed onboard/scope/sync.
+#: Why an adapter action waits: the row's link is not served, so the adapter may act on another binding.
+_LINK_NOT_READY_MESSAGE = (
+    "The adapter link of this device is not recorded yet, so adapter actions wait. See the link state on the NSO tab."
+)
 
-    Runs one adapter link attempt, the same one a management-row save queues, which onboards or
-    adopts the adapter device, pushes scope and sends sync-notify. On success the row's
-    ``adapter_link_error`` is cleared and ``adapter_device_id`` set; on a repeated failure the error
-    is refreshed for the tab banner. The message reports this attempt's own outcome.
-    """
+
+def _link_retry_message(run) -> tuple[str, str]:
+    """Return the message level and text for the outcome of one Retry link attempt."""
+    from .link_runner import LinkResult
+
+    if run.result is LinkResult.LINKED:
+        if run.recorded:
+            return "success", "Device linked to the adapter."
+        return (
+            "warning",
+            "The adapter linked this device, but NetBox could not save the result. The next link run records it.",
+        )
+    if run.result in (LinkResult.REFUSED, LinkResult.FAILED, LinkResult.UNCERTAIN):
+        text = f"Still couldn't link this device to the adapter: {run.message}"
+        if not run.recorded:
+            text += " NetBox could not save this result; the next link run retries."
+        return "error", text
+    return {
+        LinkResult.SUPERSEDED: (
+            "warning",
+            "The device or its NSO identity changed during the link attempt. The link runs again for the new values.",
+        ),
+        LinkResult.NOT_OWED: ("success", "Device linked to the adapter."),
+        LinkResult.PROVISIONING: ("warning", "A provision is in progress for this device; the link runs after it."),
+        LinkResult.BUSY: (
+            "warning",
+            "A link attempt is already running for this device; its result will appear on the tab.",
+        ),
+        LinkResult.RETIRING: (
+            "warning",
+            "The link waits until the adapter device of the previous NetBox device is retired. It runs again later.",
+        ),
+        LinkResult.PAUSED: ("warning", "Intent deployment is quiesced; the link runs after it resumes."),
+        LinkResult.ADDRESSES_CHANGED: (
+            "warning",
+            "The device addresses changed during the link attempt. The link runs again.",
+        ),
+        LinkResult.GONE: (
+            "warning",
+            "The NSO management record of this device was deleted during the link attempt, so NetBox saved no result.",
+        ),
+        LinkResult.BACKOFF: ("warning", "The link waits for its retry time."),
+    }[run.result]
+
+
+#: The Retry message when a lock wait timed out, by whether the link request was saved first.
+_LINK_RETRY_LOCKED_MESSAGES = {
+    False: "Another change holds the NSO management record of this device, so NetBox requested no link. Retry the link.",
+    True: (
+        "The link is requested, but another change holds a record it needs, so this attempt did not run. "
+        "The next link run tries again."
+    ),
+}
+
+
+class NSOAdapterLinkRetryView(AuthorizedView):
+    """POST: request and run one adapter link attempt now, and report that attempt's own outcome."""
 
     policy = EndpointPolicy(Management("change"), "adapter_action")
 
     def post(self, request, pk):
-        """Re-attempt the adapter link for the device, then redirect to the NSO tab."""
-        from .signals import LINK_NOT_RECORDED, _sync_committed_scope_to_adapter
+        """Request the link, run one attempt in this request, then redirect to the NSO tab."""
+        import time
+
+        from django.db import OperationalError
+
+        from . import link_runner
+        from .jobs import lock_wait_timed_out, lock_waits_until
 
         mgmt = self.target.management
-        outcome = _sync_committed_scope_to_adapter(type(mgmt), mgmt.pk, False)
-        if outcome != "" and not type(mgmt).objects.filter(pk=mgmt.pk).exists():
-            messages.warning(
-                request,
-                "The NSO management record of this device was deleted during the link attempt, "
-                "so NetBox saved no result.",
-            )
-        elif outcome is LINK_NOT_RECORDED:
-            messages.warning(
-                request, "The adapter linked this device, but NetBox could not save the result. Retry the link."
-            )
-        elif outcome is None:
-            messages.warning(
-                request,
-                "The adapter link attempt did not finish, so the link is not confirmed. Retry the link.",
-            )
-        elif outcome:
-            messages.error(request, f"Still couldn't link this device to the adapter: {outcome}")
-        else:
-            messages.success(request, "Device linked to the adapter.")
+        deadline = time.monotonic() + link_runner.LINK_ATTEMPT_BUDGET_SECONDS
+        requested = False
+        try:
+            # The attempt budget bounds the lock waits too, also when the database sets no lock timeout.
+            with lock_waits_until(deadline):
+                requested = link_runner.request_link(mgmt.pk) is not None
+                # A row deleted after the authorization has no demand to run; the periodic pass retires its device.
+                run = (
+                    link_runner.run_link(mgmt.pk, deadline=deadline)
+                    if requested
+                    else link_runner.LinkRun(link_runner.LinkResult.GONE, True)
+                )
+        except OperationalError as exc:
+            if not lock_wait_timed_out(exc):
+                raise
+            messages.warning(request, _LINK_RETRY_LOCKED_MESSAGES[requested])
+            return redirect(_device_nso_tab_url(mgmt.device.pk))
+        level, text = _link_retry_message(run)
+        getattr(messages, level)(request, text)
         return redirect(_device_nso_tab_url(mgmt.device.pk))
 
 
@@ -3825,8 +3918,8 @@ class NSOForceRemovalView(AuthorizedView):
                 return JsonResponse({"status": "error", "message": "Missing removal scope."}, status=400)
             messages.error(request, "Missing removal scope.")
             return redirect(_device_nso_tab_url(mgmt.device.pk))
-        if mgmt.adapter_device_id is None:
-            msg = "Device is not yet onboarded to the adapter."
+        if not mgmt.link_ready:
+            msg = _LINK_NOT_READY_MESSAGE
             if is_ajax:
                 return JsonResponse({"status": "error", "message": msg}, status=409)
             messages.warning(request, msg)
@@ -3860,8 +3953,8 @@ class _NSOGenerationActionView(AuthorizedView, abstract=True):
         from . import adapter_client as client
 
         device, mgmt = self.target.device, self.target.management
-        if mgmt is None or mgmt.adapter_device_id is None:
-            messages.warning(request, "Device is not yet onboarded.")
+        if mgmt is None or not mgmt.link_ready:
+            messages.warning(request, _LINK_NOT_READY_MESSAGE)
             return redirect(_device_nso_tab_url(device.pk))
         try:
             generation_id = int(request.POST.get("generation_id", ""))
@@ -4326,14 +4419,13 @@ def _refresh_state_snapshot(mgmt):
     from .intent_state import footprint_for_instance, mirror_transaction
     from .management_lifecycle import save_management
     from .read_gate import _is_authoritative
-    from .renderer_writer import IntentPlanStaleError
 
+    binding = (mgmt.adapter_device_id, mgmt.adapter_source_epoch)
     compliance = client.get_state(mgmt.adapter_device_id)
     doc = client.get_interfaces_doc(mgmt.adapter_device_id)
     with mirror_transaction(footprint_for_instance(mgmt)):
         current = get_object_or_404(NSODeviceManagement, pk=mgmt.pk)
-        if current.adapter_device_id != mgmt.adapter_device_id:
-            raise IntentPlanStaleError("the adapter mapping changed during refresh")
+        _require_served_binding(current, binding)
         read_state = doc.get("read_state")
         authoritative = "read_state" not in doc or (isinstance(read_state, dict) and _is_authoritative(read_state))
         interfaces = (
@@ -4360,8 +4452,8 @@ class NSORefreshStateView(AuthorizedView):
 
         for attempt in range(2):
             mgmt = self.target.reload()
-            if mgmt.adapter_device_id is None:
-                messages.warning(request, "Device is not yet onboarded to the adapter.")
+            if not mgmt.link_ready:
+                messages.warning(request, _LINK_NOT_READY_MESSAGE)
                 break
             try:
                 authoritative = _refresh_state_snapshot(mgmt)
@@ -5936,22 +6028,13 @@ def _route_map_name_edit_operations(state, old_name, planned_at):
                 family=family,
                 object_name=name,
                 status__in=signals._OWNED_PUSH_STATUSES,
-                management__adapter_device_id__isnull=False,
             ).values_list("management__device_id", flat=True)
         )
+    # An unmapped device keeps its contribution: delivery waits for the link (#1930).
     targets = (
-        dependent_route_policy_targets
-        | {
-            attached_state.management.device_id
-            for attached_state in attached
-            if attached_state.management.adapter_device_id is not None
-        },
-        {row.management.device_id for row in bgp_states if row.management.adapter_device_id is not None},
-        {
-            (row.management.device_id, row.dest_protocol)
-            for row in redistribution_states
-            if row.management.adapter_device_id is not None
-        },
+        dependent_route_policy_targets | {attached_state.management.device_id for attached_state in attached},
+        {row.management.device_id for row in bgp_states},
+        {(row.management.device_id, row.dest_protocol) for row in redistribution_states},
     )
     return plan, operations, targets
 
@@ -7484,10 +7567,7 @@ class NSOInterfaceIPStateEditView(AuthorizedView):
                     for candidate, update_fields in state_operations:
                         writer.save(candidate, update_fields=update_fields)
                 device_ids = {update["state"].interface.device_id for update in updates}
-                for mgmt in NSODeviceManagement.objects.filter(
-                    device_id__in=device_ids,
-                    adapter_device_id__isnull=False,
-                ):
+                for mgmt in NSODeviceManagement.objects.filter(device_id__in=device_ids):
                     _schedule_intent_push((mgmt.device_id, "ip"))
         except (IntentPlanStaleError, RendererTargetsChanged):
             return JsonResponse(
@@ -8436,14 +8516,28 @@ class NSOSnmpSystemInfoStateAcceptView(OverlayStateAcceptMixin):  # noqa: D101
     renderer_scope = "snmp"
 
 
-def _save_exact_overlay_fields(state, fields):
-    """Save exact overlay fields and finalize content fingerprints when needed."""
+def _save_exact_overlay_fields(state, fields, *, binding=None):
+    """Save exact overlay fields and finalize content fingerprints when needed.
+
+    *binding* is ``(management pk, (adapter device id, source epoch))`` of an adapter answer the
+    fields come from; the save refuses once that link is no longer the served one.
+    """
     from .renderer_writer import RendererMutationPlan, planned_save, renderer_mirror_writes, renderer_writes
 
     plan = RendererMutationPlan.build(saves=(planned_save(state, update_fields=fields),))
     mutation = renderer_writes(plan) if plan.changes_content else renderer_mirror_writes(plan)
     with mutation as writer:
+        if binding is not None:
+            _require_served_binding(NSODeviceManagement.objects.get(pk=binding[0]), binding[1])
         writer.save(state, update_fields=fields)
+
+
+def _require_served_binding(management, binding) -> None:
+    """Refuse a write from an adapter answer once the row's served link differs from *binding*."""
+    from .renderer_writer import IntentPlanStaleError
+
+    if not management.link_ready or (management.adapter_device_id, management.adapter_source_epoch) != binding:
+        raise IntentPlanStaleError("the adapter link changed during the request")
 
 
 def _vault_version_label(version) -> str:
@@ -8551,12 +8645,15 @@ class NSOSnmpCommunityStateHarvestView(AuthorizedView):
     def post(self, request, pk):  # noqa: D102
         from . import adapter_client
         from .forms import _vault_settings_layout
+        from .renderer_writer import IntentPlanStaleError
 
         state = self.target.primary
         redirect_url = _device_nso_tab_url(state.management.device_id)
-        if state.management.adapter_device_id is None:
-            messages.error(request, "Device is not linked to the adapter — cannot harvest.")
+        management = state.management
+        if not management.link_ready:
+            messages.error(request, _LINK_NOT_READY_MESSAGE)
             return redirect(redirect_url)
+        binding = (management.adapter_device_id, management.adapter_source_epoch)
         ref = state.vault_ref
         if not ref:
             kv_mount, base_path = _vault_settings_layout()
@@ -8569,7 +8666,7 @@ class NSOSnmpCommunityStateHarvestView(AuthorizedView):
                 return redirect(redirect_url)
             ref = f"{kv_mount}/{base_path}/community/{state.community_hash}#community"
         try:
-            result = adapter_client.harvest_community(state.management.adapter_device_id, state.community_hash, ref)
+            result = adapter_client.harvest_community(management.adapter_device_id, state.community_hash, ref)
         except AdapterError as exc:
             messages.error(request, f"Harvest failed: {public_error_message(exc)}")
             return redirect(redirect_url)
@@ -8577,10 +8674,15 @@ class NSOSnmpCommunityStateHarvestView(AuthorizedView):
         state.vault_ref = result.get("vault_ref") or ref
         state.vault_secret_hash = result.get("secret_hash") or ""
         state.vault_secret_version = result.get("version")
-        _save_exact_overlay_fields(
-            state,
-            ("vault_ref", "vault_secret_hash", "vault_secret_version"),
-        )
+        try:
+            _save_exact_overlay_fields(
+                state,
+                ("vault_ref", "vault_secret_hash", "vault_secret_version"),
+                binding=(management.pk, binding),
+            )
+        except IntentPlanStaleError:
+            messages.error(request, "The adapter link changed during the harvest. Harvest again.")
+            return redirect(redirect_url)
         messages.success(
             request,
             f"Community harvested into Vault at {state.vault_ref!r} (v{result.get('version')}).",

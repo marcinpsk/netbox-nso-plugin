@@ -74,8 +74,6 @@ class ObservationTransport(BaseAdapter):
         }
         self.device_id = device_id
         self.legacy = legacy
-        self.onboard_result = None
-        self.patch_result = None
         self.requests = []
 
     def session(self):
@@ -88,16 +86,6 @@ class ObservationTransport(BaseAdapter):
     def send(self, request, **kwargs):
         self.requests.append(request)
         endpoint = urlsplit(request.url).path.rsplit("/", 1)[-1]
-        if request.method == "POST" and endpoint == "devices" and self.onboard_result is not None:
-            response = make_response(200, self.onboard_result)
-            response.request = request
-            response.url = request.url
-            return response
-        if request.method == "PATCH" and endpoint == str(self.device_id) and self.patch_result is not None:
-            response = make_response(200, self.patch_result)
-            response.request = request
-            response.url = request.url
-            return response
         assert request.method == "GET", request.method
         path = urlsplit(request.url).path
         device_path = f"/api/v1/devices/{self.device_id}"

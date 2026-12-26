@@ -1431,7 +1431,7 @@ def run_device_reconcile(device_id: int, notify_class: bool = False) -> dict:
         if mgmt is not None and mgmt.adapter_device_id is not None:
             with suppress_intent_push(), operation("reconcile"):
                 outcome = settle_static_routes(mgmt)
-                # A link repair or unmanage operation can commit during the evidence fetch.
+                # A link or unmanage operation can commit during the evidence fetch.
                 mgmt = NSODeviceManagement.objects.filter(pk=mgmt.pk).first()
                 if (
                     mgmt is not None

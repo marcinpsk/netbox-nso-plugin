@@ -322,13 +322,14 @@ def send(
     deletions=(),
     marking_mode: str | None = None,
     push_seq: int | None = None,
+    link_control_seq: int | None = None,
     deadline_at: float | None = None,
 ):
     """Send *body* for an already-rendered key, and return the adapter's answer.
 
     The mode rides on the request as a query flag. Deletion authority uses the registry's
-    marking mode: a legacy query flag or per-object body records. The sequence is a header,
-    and only an in-protocol key carries one.
+    marking mode: a legacy query flag or per-object body records. The sequence and the link
+    control sequence are headers, and only an in-protocol key carries them.
     """
     from . import adapter_client, signals
 
@@ -356,6 +357,9 @@ def send(
         _per_object_context(stack, entry, deletions, marking_mode=marking_mode)
         if push_seq is not None and entry.in_protocol:
             stack.enter_context(adapter_client.push_seq(push_seq))
+        if link_control_seq is None:
+            raise ValueError("an intent delivery requires the link control sequence it was formed under")
+        stack.enter_context(adapter_client.link_control_seq(link_control_seq))
         return signals._send_rendered(rendered, body)
 
 
@@ -385,11 +389,21 @@ def deliver(key: str, device_id, adapter_device_id, *, mode: str = MODE_NORMAL, 
         )
     except (RendererAuditBudgetExceeded, RendererAuditRepairFailed) as exc:
         raise adapter_client.AdapterError("Renderer audit failed.", code="renderer_audit_failed") from exc
+    from .models import LINK_READY, NSODeviceManagement
+
+    link_control_seq = (
+        NSODeviceManagement.objects.filter(LINK_READY, device_id=device_id, adapter_device_id=adapter_device_id)
+        .values_list("link_control_seq", flat=True)
+        .first()
+    )
+    if link_control_seq is None:
+        raise adapter_client.AdapterError("The adapter link of this device is not recorded.", code="link_not_ready")
     rendered = render(key, device_id, adapter_device_id)
     return send(
         rendered,
         rendered.payload,
         mode=mode,
         mark=mark,
+        link_control_seq=link_control_seq,
         deadline_at=drain._send_clock() + SEND_DEADLINE.total_seconds(),
     )

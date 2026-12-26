@@ -480,8 +480,6 @@ class _ControlDrip(_Drip):
         self.wfile.flush()
         return None
 
-    do_PUT = do_GET
-
 
 class TestManagementControlDeadline(_DripCase):
     tag = "control-deadline"
@@ -525,6 +523,3 @@ class TestManagementControlDeadline(_DripCase):
 
     def test_control_scope_read_obeys_the_shared_audit_deadline(self):
         self._assert_control_request_is_bounded(2)
-
-    def test_control_scope_write_obeys_the_shared_audit_deadline(self):
-        self._assert_control_request_is_bounded(3)

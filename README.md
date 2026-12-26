@@ -28,8 +28,11 @@ become intent that is applied back to the device through NSO (reconcile-mode com
   **Apply**, with job polling.
 - Device onboarding NetBox → NSO (create node, fetch host keys, sync-from) from the
   NSO Devices dashboard.
-- Exposes `NSODeviceManagement` at `/api/plugins/nso/device-management/` for the
-  adapter's self-healing reconcile path.
+- One durable adapter link per managed device: a change of the device, its NSO identity or
+  its control settings makes a link owed; one fenced request binds the adapter device and
+  replaces its control state. The tab shows "Adapter link pending" until the link is recorded,
+  and intent and adapter actions wait for it. A deleted or moved record retires its adapter device.
+- Exposes `NSODeviceManagement` at `/api/plugins/nso/device-management/`.
 
 ## Requirements
 
@@ -184,6 +187,31 @@ and `--verify --device ID` sends one no-deletion static push before resume. A fa
 Resume the paired adapter admissions only after both components pass their cutover gates.
 Local HTTP-double tests do not establish live NSO acceptance.
 
+### Adapter link cutover
+
+The adapter link job installs as a paired cutover of the plugin and the adapter. Its migration
+makes every management row owe its link. While the gate is quiesced, the ordinary link runner
+waits, and the drain, Apply and store preparation wait for the link. Before you start, let every
+open provision attempt end on the old code. The new code cannot resend a provision attempt that the
+old code opened, because that attempt has no link sequence. Use this order:
+
+1. On the old code, run `nso_intent_deployment_gate --prepare`. Stop the adapter admissions as above.
+2. Install the plugin and the adapter code together, and run the plugin migrations.
+3. Run `nso_intent_deployment_gate --prepare --paired-activation`.
+4. Run `nso_intent_deployment_gate --link`. It runs the link of every row that owes one, under
+   the gate, and names each device whose link did not complete. Fix the cause and run it again;
+   each run retries at once, like Retry. A row that is provisioning or whose provision failed
+   cannot change under the gate: the fleet run names it as waiting for its provision and does
+   not fail on it. `--link --device ID` runs one device, and fails when that device is not
+   linked at the end, also when it waits for its provision. After the gate opens, a provision
+   that completes links its row; delete a row whose provision failed and provision it again.
+5. Import and accept routers, and run `--prepare-store` for each active stream, as above.
+6. Run the probes and `--verify`. Then resume the adapter admissions.
+
+A link admits an adapter sync job. The adapter admits it also while its Apply, removal,
+cadence, sweeper and reclaimer admissions are stopped; the sync runs when the adapter workers run.
+A plain `--verify --device ID` runs the link of that device first when it owes one.
+
 Terminal Apply history has a 30-day minimum retention period.
 `nso_prune_apply_ledger --batch-size 100` is a dry run.
 Add `--execute` to delete eligible history. A daily NetBox system job uses the same
@@ -194,3 +222,17 @@ Active or repeatable selections, unresolved executions, current badges, fences, 
 referenced prior snapshots retain their evidence.
 Listed adapter generations retain all consumed carrier certificates for historical recovery.
 The pruning scan requires a reachable adapter with a stable store identity.
+
+### Restore
+
+A plugin database restore must not meet adapter link requests from before the restore.
+Do these steps in this order:
+
+1. Stop every plugin process (web, RQ workers) before you replace the database.
+2. Restore the database, then restart the adapter. The restart drops the link requests in flight.
+3. Run `nso_intent_restore` before you start the plugin processes. It reads the adapter's link
+   fence, moves the plugin link sequence above it, and makes every management row owe a link
+   under a source fence before the deployment gate opens.
+
+An adapter store restore rotates the store incarnation. The plugin adopts the new incarnation
+and requests a link for every row.

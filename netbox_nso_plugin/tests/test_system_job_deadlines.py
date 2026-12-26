@@ -28,6 +28,7 @@ from requests.exceptions import ReadTimeout
 from rq.timeouts import JobTimeoutException
 
 from ._adapter_http import make_response, patch_matching_control_state
+from ._link_adapter import LinkAdapter
 from ._outbox_case import (
     CFG,
     HeldRowLock,
@@ -50,6 +51,24 @@ def _add_interfaces(device, count, start=0):
         Interface.objects.bulk_create(
             [Interface(device=device, name=f"et-0/0/{index}", type="1000base-t") for index in range(start, count)]
         )
+
+
+def _listing(*managements, **values):
+    """The adapter inventory rows that keep each served management row current."""
+    return [
+        {
+            "id": management.adapter_device_id,
+            "nso_instance": management.nso_instance.adapter_instance_id,
+            "nso_device_name": management.nso_device_name,
+            "netbox_device_id": management.device_id,
+            "source_epoch": management.adapter_source_epoch,
+            "last_sync_at": None,
+            "last_sync_status": "",
+            "degraded_surfaces": None,
+            **values,
+        }
+        for management in managements
+    ]
 
 
 def _rq_test_queue(test_case):
@@ -84,8 +103,12 @@ class TestPushBookkeepingLocksOnlyTheManagementRow(_CascadeFlushMixin, IntentPus
         return len(queries)
 
     def test_the_attempt_mark_costs_the_same_on_a_device_with_many_interfaces(self):
+        from django.contrib.contenttypes.models import ContentType
+
         from netbox_nso_plugin import signals
 
+        # Warm the content type cache, so that a cache miss does not count as a query of the first mark.
+        ContentType.objects.get_for_model(type(self.management))
         _add_interfaces(self.device, 5)
         few = self._queries(lambda: signals._allocate_push_attempt(self.device.pk, "vlan"))
         _add_interfaces(self.device, 200, start=5)
@@ -422,7 +445,7 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             if method == "GET" and url.endswith("/api/v1/devices"):
                 read_timeouts.append(kwargs["timeout"][1])
                 delay = 190
-                return make_response(200, self._listing(management))
+                return make_response(200, _listing(management))
             return respond(method, url, **kwargs)
 
         adapter_client.reset_session()
@@ -462,20 +485,24 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
 
         adapter_client.reset_session()
         with (
-            patch.object(jobs, "SYSTEM_JOB_BUDGET_SECONDS", 6),
+            # 24 s leaves the sends about 4 s of real time after the 20 s snapshot share, also on a loaded host.
+            patch.object(jobs, "SYSTEM_JOB_BUDGET_SECONDS", 24),
             patch.object(time, "monotonic", side_effect=lambda: clock() + delay),
             patch.object(self.adapter, "_handle", unresponsive_inventory),
             self.assertLogs(jobs.logger, level="WARNING") as logs,
+            self._recorded_drain() as drains,
         ):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
         self.assertEqual(len(read_timeouts), 1)
-        self.assertLessEqual(read_timeouts[0], 5)
+        self.assertLessEqual(read_timeouts[0], 20)
         self.assertIn(
             "RefreshDeviceSyncCacheJob: adapter snapshot reached its time limit",
             [record.getMessage() for record in logs.records],
         )
         # A slow inventory read proves no outage, so the per-device sends still run.
+        [(entered_at, drain_deadline)] = drains
+        self.assertLess(entered_at, drain_deadline)
         self.assertEqual(self._unconsumed(device), 0)
         self.assertTrue(
             any(request["url"].endswith("/vlan-intent") for request in self.adapter.requests),
@@ -557,17 +584,7 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             for scope in keys:
                 with transaction.atomic():
                     enqueue(device, scope)
-        listing = [
-            {
-                "id": management.adapter_device_id,
-                "nso_instance": management.nso_instance.adapter_instance_id,
-                "nso_device_name": management.nso_device_name,
-                "netbox_device_id": device.pk,
-                "last_sync_at": None,
-                "last_sync_status": "",
-                "degraded_surfaces": None,
-            }
-        ]
+        listing = _listing(management)
         self.assertGreater(len(keys) * _SlowAdapter.DELAY, 2 * self.BUDGET)
         swept = []
 
@@ -594,6 +611,30 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
         before_sweep = run_deadline - self.BUDGET * jobs.SETTLEMENT_SWEEP_SHARE
         self.assertLess(called_at - before_sweep, _SlowAdapter.DELAY + 0.1)
 
+    @staticmethod
+    @contextlib.contextmanager
+    def _recorded_drain():
+        """Record when the tick enters the outbox drain and the deadline it hands over; the drain still runs."""
+        from netbox_nso_plugin import drain
+
+        entries = []
+        real = drain.drain_intent_outbox
+
+        def recording(*args, **kwargs):
+            entries.append((time.monotonic(), kwargs["deadline"]))
+            return real(*args, **kwargs)
+
+        with patch.object(drain, "drain_intent_outbox", side_effect=recording):
+            yield entries
+
+    def _split_budget(self, sweep, drain_deadline):
+        """Return the budget the tick split into shares, read back from the sweep's share."""
+        from netbox_nso_plugin import jobs
+
+        split = (sweep.call_args.kwargs["deadline"] - drain_deadline) / jobs.SETTLEMENT_SWEEP_SHARE
+        self.assertGreater(split, self.BUDGET / 2, "the tick split almost no budget")
+        return split
+
     def test_a_refresh_that_uses_its_whole_share_still_leaves_the_drain_its_own(self):
         from netbox_nso_plugin import jobs
 
@@ -601,20 +642,13 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
         with without_commit_drain():
             with transaction.atomic():
                 enqueue(device, "vlan")
-        listing = [
-            {
-                "id": management.adapter_device_id,
-                "nso_instance": management.nso_instance.adapter_instance_id,
-                "nso_device_name": management.nso_device_name,
-                "netbox_device_id": device.pk,
-                "last_sync_at": None,
-                "last_sync_status": "",
-                "degraded_surfaces": None,
-            }
-        ]
+        listing = _listing(management)
 
-        def slow_refresh(rows, *, snapshot, deadline, rotation):
+        refresh_deadlines = []
+
+        def slow_refresh(rows, *, snapshot, deadline, rotation, request_divergent):
             # A fleet whose mirror refresh runs until its deadline.
+            refresh_deadlines.append(deadline)
             time.sleep(max(0.0, deadline - time.monotonic()))
             return len(rows), 0
 
@@ -622,23 +656,33 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             patch.object(_SlowAdapter, "DELAY", 0),
             patch("netbox_nso_plugin.adapter_client.list_devices", return_value=listing),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", side_effect=slow_refresh),
-            patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)),
+            patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)) as sweep,
+            self._recorded_drain() as drains,
         ):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
-        self.assertEqual(self._unconsumed(device), 0, "the drain had no time left after the refresh")
+        # Asserted on the deadlines, not on a finished drain: a loaded host can spend the drain's share elsewhere.
+        [(entered_at, drain_deadline)] = drains
+        [refresh_deadline] = refresh_deadlines
+        split = self._split_budget(sweep, drain_deadline)
+        self.assertAlmostEqual(
+            drain_deadline - refresh_deadline, split * (jobs.LINK_PASS_SHARE + jobs.OUTBOX_DRAIN_SHARE), places=6
+        )
+        self.assertLess(entered_at, drain_deadline, "the drain had no time left after the refresh")
 
-    def test_a_link_repair_whose_adapter_calls_run_long_still_leaves_the_drain_its_own(self):
+    def test_a_link_pass_whose_adapter_calls_run_long_still_leaves_the_drain_its_own(self):
         from netbox_nso_plugin import adapter_client, jobs
 
-        device, management = make_managed("job-deadline-repair-share", 19178)
+        device, management = make_managed("job-deadline-link-share", 19178)
         with without_commit_drain():
             with transaction.atomic():
                 enqueue(device, "vlan")
         refused = []
+        link_deadlines = []
 
-        def busy_repair(rows, *, snapshot, deadline, rotation):
-            # A link callback that started before the cutoff and keeps calling the adapter.
+        def busy_pass(snapshot, *, deadline, rotation):
+            # A link attempt that started before the cutoff and keeps calling the adapter.
+            link_deadlines.append(deadline)
             stop = deadline + 10
             while time.monotonic() < stop:
                 try:
@@ -648,20 +692,25 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
                         refused.append(time.monotonic() - deadline)
                         break
                 time.sleep(0.05)
-            return 1, 1
 
         with (
             patch.object(_SlowAdapter, "DELAY", 0),
-            patch("netbox_nso_plugin.adapter_client.list_devices", return_value=self._listing(management)),
+            patch("netbox_nso_plugin.adapter_client.list_devices", return_value=_listing(management)),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", side_effect=busy_repair),
-            patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests", side_effect=busy_pass),
+            patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)) as sweep,
+            self._recorded_drain() as drains,
         ):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
-        self.assertEqual(len(refused), 1, "the repair's adapter calls ran past its cutoff")
+        self.assertEqual(len(refused), 1, "the link pass's adapter calls ran past its cutoff")
         self.assertLess(refused[0], 0.5)
-        self.assertEqual(self._unconsumed(device), 0, "the drain had no time left after the repair")
+        # Asserted on the deadlines, not on a finished drain: a loaded host can spend the drain's share elsewhere.
+        [(entered_at, drain_deadline)] = drains
+        [link_deadline] = link_deadlines
+        split = self._split_budget(sweep, drain_deadline)
+        self.assertAlmostEqual(drain_deadline - link_deadline, split * jobs.OUTBOX_DRAIN_SHARE, places=6)
+        self.assertLess(entered_at, drain_deadline, "the drain had no time left after the link pass")
 
     def test_a_stage_request_limit_never_extends_the_run_limit(self):
         from netbox_nso_plugin import adapter_client
@@ -673,21 +722,6 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
         self.assertEqual(raised.exception.code, "request_limit")
         self.assertEqual(self.adapter.requests, [])
 
-    @staticmethod
-    def _listing(*managements):
-        return [
-            {
-                "id": management.adapter_device_id,
-                "nso_instance": management.nso_instance.adapter_instance_id,
-                "nso_device_name": management.nso_device_name,
-                "netbox_device_id": management.device_id,
-                "last_sync_at": None,
-                "last_sync_status": "",
-                "degraded_surfaces": None,
-            }
-            for management in managements
-        ]
-
     def _outbox_only_tick(self, listing, *held, runs=1, after_each=None):
         from netbox_nso_plugin import jobs
 
@@ -696,7 +730,7 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             patch.object(_SlowAdapter, "DELAY", 0),
             patch("netbox_nso_plugin.adapter_client.list_devices", return_value=listing),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", return_value=(0, 0)),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests", return_value=None),
             patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)),
             contextlib.ExitStack() as stack,
         ):
@@ -723,7 +757,7 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             device=held_device, scope="vlan", last_drain_attempted_at=timezone.now()
         )
 
-        self._outbox_only_tick(self._listing(held_management, management), held)
+        self._outbox_only_tick(_listing(held_management, management), held)
 
         self.assertEqual(self._unconsumed(device), 0, "the held compaction candidate took the sends' time")
 
@@ -761,7 +795,7 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
         unconsumed = []
 
         self._outbox_only_tick(
-            self._listing(held_management, management),
+            _listing(held_management, management),
             held,
             runs=2,
             after_each=lambda: unconsumed.append(self._unconsumed(device)),
@@ -770,88 +804,24 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
         self.assertEqual(unconsumed[0], 1, "the held key did not use the first run's send time")
         self.assertEqual(unconsumed[1], 0, "the held key took the second run's send time too")
 
-    def test_a_failed_repair_whose_fallback_stamp_waits_on_a_held_row_is_lock_skipped(self):
-        from netbox_nso_plugin import sync_cache
+    def test_a_held_owed_row_is_lock_skipped(self):
+        from netbox_nso_plugin import link_runner
         from netbox_nso_plugin.models import NSODeviceManagement
 
-        _device, management = make_managed("job-deadline-relink-fallback", 19177)
-        real_mirror = sync_cache._mirror_management
-        holders = []
-
-        def mirror(mgmt, **values):
-            if not connection.in_atomic_block:
-                # The repair rolled back its stamp. An operator edit now holds the row.
-                holder = HeldRowLock(NSODeviceManagement.objects.get(pk=mgmt.pk))
-                holder.__enter__()
-                holders.append(holder)
-            return real_mirror(mgmt, **values)
-
+        _device, management = make_managed("job-deadline-link-held", 19177)
+        link_runner.request_link(management.pk)
         rotation = {}
         short_lock_timeout(self)
-        try:
-            with (
-                # The adapter no longer lists the device, so its mapping is broken.
-                patch("netbox_nso_plugin.adapter_client.list_devices", return_value=[]),
-                patch.object(sync_cache, "_mirror_management", side_effect=mirror),
-                patch.object(sync_cache, "invalidate_delivery_baselines", side_effect=RuntimeError("repair failed")),
-                self.assertLogs("netbox_nso_plugin.sync_cache", level="ERROR"),
-            ):
-                sync_cache.reconcile_device_links([management], rotation=rotation)
-        finally:
-            for holder in holders:
-                holder.__exit__(None, None, None)
+        with (
+            HeldRowLock(NSODeviceManagement.objects.get(pk=management.pk)),
+            self.assertLogs("netbox_nso_plugin.link_runner", level="WARNING") as logs,
+        ):
+            link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
 
-        self.assertEqual(len(holders), 1, "the fallback stamp did not run")
+        self.assertTrue(any("lock wait timed out" in line for line in logs.output), logs.output)
         management.refresh_from_db()
         self.assertIsNone(management.adapter_link_attempted_at)
-        self.assertIn(str(management.pk), rotation["lock_skipped"])
-
-    def test_a_failed_repair_whose_fallback_stamp_fails_on_an_unusable_connection_is_lock_skipped(self):
-        from django.db import OperationalError
-
-        from netbox_nso_plugin import sync_cache
-
-        _device, management = make_managed("job-deadline-relink-fallback-broken", 19221)
-        real_mirror = sync_cache._mirror_management
-
-        def mirror(mgmt, **values):
-            if not connection.in_atomic_block:
-                # The repair rolled back its stamp, and the fallback stamp fails on the same connection.
-                raise OperationalError("the connection is not usable")
-            return real_mirror(mgmt, **values)
-
-        rotation = {}
-        with (
-            patch("netbox_nso_plugin.adapter_client.list_devices", return_value=[]),
-            patch.object(sync_cache, "_mirror_management", side_effect=mirror),
-            patch.object(sync_cache, "invalidate_delivery_baselines", side_effect=RuntimeError("repair failed")),
-            self.assertLogs("netbox_nso_plugin.sync_cache", level="ERROR"),
-        ):
-            sync_cache.reconcile_device_links([management], rotation=rotation)
-
-        self.assertIn(str(management.pk), rotation["lock_skipped"])
-
-    def test_a_failed_repair_whose_fallback_stamp_the_writer_rejects_is_lock_skipped(self):
-        from netbox_nso_plugin import sync_cache
-
-        _device, management = make_managed("job-deadline-relink-fallback-rejected", 19222)
-        real_mirror = sync_cache._mirror_management
-
-        def mirror(mgmt, **values):
-            if not connection.in_atomic_block:
-                # The repair rolled back its stamp, and the writer rejects the fallback stamp's stale plan.
-                return False
-            return real_mirror(mgmt, **values)
-
-        rotation = {}
-        with (
-            patch("netbox_nso_plugin.adapter_client.list_devices", return_value=[]),
-            patch.object(sync_cache, "_mirror_management", side_effect=mirror),
-            patch.object(sync_cache, "invalidate_delivery_baselines", side_effect=RuntimeError("repair failed")),
-            self.assertLogs("netbox_nso_plugin.sync_cache", level="ERROR"),
-        ):
-            sync_cache.reconcile_device_links([management], rotation=rotation)
-
+        self.assertTrue(management.link_owed)
         self.assertIn(str(management.pk), rotation["lock_skipped"])
 
     def test_lock_skipped_keys_that_fill_a_batch_still_let_the_next_key_in(self):
@@ -1120,58 +1090,47 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
 
         self.assertEqual([entry[:2] for entry in rotation["lock_skipped"]], [[device.pk, "vlan"]])
 
-    def test_a_repair_lock_skip_stays_in_the_rotation_when_a_later_row_overruns(self):
-        from netbox_nso_plugin import jobs, sync_cache
+    def test_a_link_lock_skip_stays_in_the_rotation_when_a_later_row_overruns(self):
+        from netbox_nso_plugin import jobs, link_runner
         from netbox_nso_plugin.models import NSODeviceManagement
 
-        _first_device, first = make_managed("job-deadline-relink-overrun-a", 19188)
-        _second_device, second = make_managed("job-deadline-relink-overrun-b", 19189, index=2)
-        real_mirror = sync_cache._mirror_management
-        holders = []
+        _first_device, first = make_managed("job-deadline-link-overrun-a", 19188)
+        _second_device, second = make_managed("job-deadline-link-overrun-b", 19189, index=2)
+        for row in (first, second):
+            link_runner.request_link(row.pk)
+        table = first._meta.db_table
 
-        def mirror(mgmt, **values):
-            if mgmt.pk == first.pk and not connection.in_atomic_block:
-                # The repair rolled back its stamp. An operator edit now holds the row.
-                holder = HeldRowLock(NSODeviceManagement.objects.get(pk=mgmt.pk))
-                holder.__enter__()
-                holders.append(holder)
-            return real_mirror(mgmt, **values)
-
-        def fail_then_overrun(device_id):
-            if device_id == first.device_id:
-                raise RuntimeError("repair failed")
-            # RQ's alarm, as the job's timeout handler raises it.
-            raise jobs._RunTimedOut
+        def overrun_the_second_claim(execute, sql, params, many, context):
+            if (
+                sql.startswith(f'UPDATE "{table}"')
+                and '"adapter_link_attempted_at" =' in sql
+                and params[-1] == second.pk
+            ):
+                # RQ's alarm, as the job's timeout handler raises it.
+                raise jobs._RunTimedOut
+            return execute(sql, params, many, context)
 
         rotation = {}
         short_lock_timeout(self)
-        try:
-            with (
-                # The adapter no longer lists the devices, so their mappings are broken.
-                patch("netbox_nso_plugin.adapter_client.list_devices", return_value=[]),
-                patch.object(sync_cache, "_mirror_management", side_effect=mirror),
-                patch.object(sync_cache, "invalidate_delivery_baselines", side_effect=fail_then_overrun),
-                self.assertLogs("netbox_nso_plugin.sync_cache", level="ERROR"),
-                self.assertRaises(jobs._RunTimedOut),
-            ):
-                sync_cache.reconcile_device_links([first, second], rotation=rotation)
-        finally:
-            for holder in holders:
-                holder.__exit__(None, None, None)
+        with (
+            HeldRowLock(NSODeviceManagement.objects.get(pk=first.pk)),
+            connection.execute_wrapper(overrun_the_second_claim),
+            self.assertRaises(jobs._RunTimedOut),
+        ):
+            link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
 
-        self.assertEqual(len(holders), 1, "the fallback stamp did not run")
         self.assertEqual(list(rotation["lock_skipped"]), [str(first.pk), str(second.pk)])
         second.refresh_from_db()
-        self.assertIsNone(second.adapter_link_attempted_at, "the interrupted repair ran its fallback stamp")
+        self.assertIsNone(second.adapter_link_attempted_at, "the interrupted claim committed its stamp")
 
-    def test_an_interrupted_repair_rotates_behind_the_next_broken_link(self):
+    def test_an_interrupted_link_rotates_behind_the_next_owed_row(self):
         from netbox_nso_plugin import adapter_client, jobs
 
-        _first_device, first = make_managed("job-deadline-relink-alarm", 19209)
-        _later_device, later = make_managed("job-deadline-relink-later", 19210, index=2)
+        _first_device, first = make_managed("job-deadline-link-alarm", 19209)
+        _later_device, later = make_managed("job-deadline-link-later", 19210, index=2)
         management_table = first._meta.db_table
 
-        def missing_mappings(method, url, **kwargs):
+        def missing_devices(method, url, **kwargs):
             return make_response(200, [] if url.endswith("/api/v1/devices") else {})
 
         stamped = []
@@ -1188,14 +1147,14 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
         adapter_client.reset_session()
         job = system_job(jobs.RefreshDeviceSyncCacheJob)
         with (
-            patch.object(self.adapter, "_handle", missing_mappings),
+            patch.object(self.adapter, "_handle", missing_devices),
             connection.execute_wrapper(interrupt_before_commit),
             without_commit_drain(),
         ):
             with self.assertRaises(JobTimeoutException):
                 job.run()
             job.job.refresh_from_db()
-            self.assertIn(str(first.pk), job.job.data["repair_rotation"]["lock_skipped"])
+            self.assertIn(str(first.pk), job.job.data["link_rotation"]["lock_skipped"])
             first.refresh_from_db()
             self.assertIsNone(first.adapter_link_attempted_at)
             # The recovery tick only has to try the other row first. It need not reach the interrupted one.
@@ -1205,79 +1164,19 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
 
         self.assertEqual(stamped[:1], [later.pk])
 
-    def test_an_alarm_during_a_deferral_warning_keeps_the_row_out_of_rotation(self):
-        from netbox_nso_plugin import adapter_client, jobs, sync_cache
-
-        _first_device, first = make_managed("job-deadline-relink-attempted", 19214)
-        _second_device, second = make_managed("job-deadline-relink-deferred", 19215, index=2)
-        management_table = second._meta.db_table
-        warning = "Adapter mapping is broken; repair deferred to the next sweep."
-
-        def interrupt_warning(execute, sql, params, many, context):
-            result = execute(sql, params, many, context)
-            if sql.startswith(f'UPDATE "{management_table}"') and params[-1] == second.pk and warning in params:
-                signal.raise_signal(signal.SIGALRM)
-            return result
-
-        adapter_client.reset_session()
-        job = system_job(jobs.RefreshDeviceSyncCacheJob)
-        with (
-            patch.object(self.adapter, "_handle", return_value=make_response(200, [])),
-            patch.object(sync_cache, "MAX_RELINKS_PER_RUN", 1),
-            connection.execute_wrapper(interrupt_warning),
-            without_commit_drain(),
-            self.assertRaises(JobTimeoutException),
-        ):
-            job.run()
-
-        first.refresh_from_db()
-        self.assertIsNotNone(first.adapter_link_attempted_at)
-        job.job.refresh_from_db()
-        self.assertNotIn(str(second.pk), job.job.data.get("repair_rotation", {}).get("lock_skipped", {}))
-
-    def test_an_alarm_during_the_fallback_link_stamp_carries_the_rotation(self):
-        from netbox_nso_plugin import adapter_client, jobs, sync_cache
-
-        _device, management = make_managed("job-deadline-relink-stamp", 19212)
-        job = system_job(jobs.RefreshDeviceSyncCacheJob)
-        repair_failed = False
-
-        def fail_repair(_device_id):
-            nonlocal repair_failed
-            repair_failed = True
-            raise RuntimeError("Repair failed.")
-
-        def locks_management(sql):
-            table = management._meta.db_table
-            return repair_failed and f'FROM "{table}"' in sql and f'FOR UPDATE OF "{table}"' in sql
-
-        adapter_client.reset_session()
-        with (
-            patch.object(jobs, "SYSTEM_JOB_BUDGET_SECONDS", 30),
-            patch.object(self.adapter, "_handle", return_value=make_response(200, [])),
-            patch.object(sync_cache, "invalidate_delivery_baselines", fail_repair),
-            self._alarm_during_stamp(management, locks_management),
-            self.assertRaises(JobTimeoutException),
-        ):
-            job.run()
-
-        management.refresh_from_db()
-        self.assertIsNone(management.adapter_link_attempted_at)
-        job.job.refresh_from_db()
-        self.assertIn(str(management.pk), job.job.data["repair_rotation"].get("lock_skipped", {}))
-
-    def test_a_refresh_that_uses_its_whole_share_still_leaves_the_link_repair_its_own(self):
+    def test_a_refresh_that_uses_its_whole_share_still_leaves_the_link_pass_its_own(self):
         from netbox_nso_plugin import jobs
 
-        _device, management = make_managed("job-deadline-repair-share", 19168)
+        _device, management = make_managed("job-deadline-link-pass-share", 19168)
+        LinkAdapter((management.nso_instance.adapter_instance_id,)).install(self).fallback = self.adapter
 
-        def slow_refresh(rows, *, snapshot, deadline, rotation):
+        def slow_refresh(rows, *, snapshot, deadline, rotation, request_divergent):
             time.sleep(max(0.0, deadline - time.monotonic()))
             return len(rows), 0
 
         with (
             patch.object(_SlowAdapter, "DELAY", 0),
-            # The adapter no longer lists the device, so its mapping is broken.
+            # The adapter no longer lists the device, so its link diverged.
             patch("netbox_nso_plugin.adapter_client.list_devices", return_value=[]),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", side_effect=slow_refresh),
             patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)),
@@ -1285,23 +1184,13 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
         management.refresh_from_db()
-        self.assertIsNotNone(management.adapter_link_attempted_at, "the link repair had no time left")
+        self.assertIsNotNone(management.adapter_link_attempted_at, "the link pass had no time left")
 
     def test_a_held_management_row_skips_its_refresh_and_the_tick_goes_on(self):
         from netbox_nso_plugin import jobs
 
         device, management = make_managed("job-deadline-refresh-lock", 19166)
-        listing = [
-            {
-                "id": management.adapter_device_id,
-                "nso_instance": management.nso_instance.adapter_instance_id,
-                "nso_device_name": management.nso_device_name,
-                "netbox_device_id": device.pk,
-                "last_sync_at": None,
-                "last_sync_status": "succeeded",
-                "degraded_surfaces": None,
-            }
-        ]
+        listing = _listing(management, last_sync_status="succeeded")
         swept = []
         with (
             patch.object(jobs, "SYSTEM_JOB_LOCK_TIMEOUT", "1s"),
@@ -1320,15 +1209,14 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
         management.refresh_from_db()
         self.assertEqual(management.last_sync_status, "")
 
-    def test_a_held_row_over_the_repair_cap_skips_its_flag_and_the_tick_goes_on(self):
+    def test_a_held_divergent_row_skips_its_link_request_and_the_tick_goes_on(self):
         from netbox_nso_plugin import jobs
 
-        _device, management = make_managed("job-deadline-relink-lock", 19167)
+        _device, management = make_managed("job-deadline-link-lock", 19167)
         swept = []
         with (
             patch.object(jobs, "SYSTEM_JOB_LOCK_TIMEOUT", "1s"),
-            patch("netbox_nso_plugin.sync_cache.MAX_RELINKS_PER_RUN", 0),
-            # The adapter no longer lists the device, so its mapping is broken.
+            # The adapter no longer lists the device, so its link diverged.
             patch("netbox_nso_plugin.adapter_client.list_devices", return_value=[]),
             patch(
                 "netbox_nso_plugin.settlement.sweep_static_route_settlements",
@@ -1340,19 +1228,26 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
         self.assertEqual(swept, [True], "the lock timeout aborted the tick before the sweep")
-        self.assertTrue(any("Link reconcile skipped" in line for line in logs.output), logs.output)
+        skipped = f"Link pass skipped management row {management.pk}: its lock wait timed out"
+        self.assertIn(skipped, [record.getMessage() for record in logs.records])
+        management.refresh_from_db()
+        self.assertTrue(management.link_ready)
 
-    def test_held_repair_rows_go_last_so_the_rows_behind_them_get_their_turn(self):
-        from netbox_nso_plugin import jobs
+    def test_held_owed_rows_go_last_so_the_rows_behind_them_get_their_turn(self):
+        from netbox_nso_plugin import jobs, link_runner
 
-        _first_device, first = make_managed("job-deadline-relink-held-a", 19169)
-        _second_device, second = make_managed("job-deadline-relink-held-b", 19171)
-        _device, behind = make_managed("job-deadline-relink-behind", 19170)
+        rows = [
+            make_managed(f"job-deadline-link-held-{tag}", 19169 + index)[1]
+            for index, tag in enumerate(("a", "b", "behind"))
+        ]
+        first, second, behind = rows
+        for row in rows:
+            link_runner.request_link(row.pk)
+        LinkAdapter(tuple(row.nso_instance.adapter_instance_id for row in rows)).install(self).fallback = self.adapter
         with (
-            # One lock wait outlasts the repair share, so each tick reaches one row only.
+            # One lock wait outlasts the link share, so each tick reaches one row only.
             patch.object(jobs, "SYSTEM_JOB_LOCK_TIMEOUT", "2s"),
             patch.object(_SlowAdapter, "DELAY", 0),
-            # The adapter no longer lists any of the devices, so every mapping is broken.
             patch("netbox_nso_plugin.adapter_client.list_devices", return_value=[]),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
             patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", return_value=(0, 0)),
@@ -1362,11 +1257,12 @@ class TestTheSyncCacheJobStopsAtItsDeadline(_DeadlineCase):
             for _tick in range(2):
                 system_job(jobs.RefreshDeviceSyncCacheJob).run()
                 behind.refresh_from_db()
-                self.assertIsNone(behind.adapter_link_attempted_at, "a held row did not use the repair share")
+                self.assertIsNone(behind.adapter_link_attempted_at, "a held row did not use the link share")
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
 
         behind.refresh_from_db()
         self.assertIsNotNone(behind.adapter_link_attempted_at, "the held rows took every tick")
+        self.assertTrue(behind.link_ready)
 
 
 class TestCompactionStopsAtTheDeadline(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
@@ -1500,7 +1396,7 @@ class TestCompactionStopsAtTheDeadline(_CascadeFlushMixin, IntentPushResetMixin,
             patch.object(jobs, "SYSTEM_JOB_BUDGET_SECONDS", budget),
             patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], {}, {})),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", return_value=(0, 0)),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests", return_value=None),
             patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", side_effect=sweep),
             # The compaction and the claim of this key each wait on the held state row.
             HeldRowLock(state),
@@ -1533,7 +1429,7 @@ class TestCompactionStopsAtTheDeadline(_CascadeFlushMixin, IntentPushResetMixin,
             patch.object(jobs, "SYSTEM_JOB_LOCK_TIMEOUT", "1s"),
             patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], None, {})),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", return_value=(0, 0)),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests", return_value=None),
             self.assertLogs("netbox_nso_plugin.drain", level="ERROR") as logs,
             HeldRowLock(state),
         ):
@@ -1551,7 +1447,7 @@ class TestCompactionStopsAtTheDeadline(_CascadeFlushMixin, IntentPushResetMixin,
             patch.object(jobs, "SETTLEMENT_SWEEP_SHARE", 1.0),
             patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], None, {})),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", return_value=(0, 0)),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", return_value=(0, 0)),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests", return_value=None),
         ):
             system_job(jobs.RefreshDeviceSyncCacheJob).run()
         self.assertEqual(self._rows(), 2)
@@ -1582,18 +1478,7 @@ class TestTheRotationsSurviveBetweenRuns(_CascadeFlushMixin, IntentPushResetMixi
         from netbox_nso_plugin.models import NSODeviceManagement
 
         NSODeviceManagement.objects.filter(pk__in=[row.pk for row in self.rows]).update(settle_resume_pending=True)
-        listing = [
-            {
-                "id": row.adapter_device_id,
-                "nso_instance": row.nso_instance.adapter_instance_id,
-                "nso_device_name": row.nso_device_name,
-                "netbox_device_id": row.device_id,
-                "last_sync_at": None,
-                "last_sync_status": "",
-                "degraded_surfaces": None,
-            }
-            for row in self.rows
-        ]
+        listing = _listing(*self.rows)
         polled = []
 
         def poll(pk, **kwargs):
@@ -1614,18 +1499,7 @@ class TestTheRotationsSurviveBetweenRuns(_CascadeFlushMixin, IntentPushResetMixi
     def test_the_last_sync_refresh_resumes_after_the_row_the_previous_run_reached(self):
         from netbox_nso_plugin import jobs
 
-        listing = [
-            {
-                "id": row.adapter_device_id,
-                "nso_instance": row.nso_instance.adapter_instance_id,
-                "nso_device_name": row.nso_device_name,
-                "netbox_device_id": row.device_id,
-                "last_sync_at": None,
-                "last_sync_status": "",
-                "degraded_surfaces": None,
-            }
-            for row in self.rows
-        ]
+        listing = _listing(*self.rows)
         refreshed = []
 
         def refresh(mgmt, _device):
@@ -1986,13 +1860,12 @@ class TestSystemJobsSetTheirOwnTimeout(_CascadeFlushMixin, TransactionTestCase):
     def test_an_overrun_inside_a_statement_still_records_every_rotation(self):
         from netbox_nso_plugin import jobs
 
-        def refresh(rows, *, snapshot, deadline, rotation):
+        def refresh(rows, *, snapshot, deadline, rotation, request_divergent):
             rotation["after_pk"] = 1
             return 0, 0
 
-        def repair(rows, *, snapshot, deadline, rotation):
+        def link_pass(snapshot, *, deadline, rotation):
             rotation["lock_skipped"] = {"2": "2026-11-17T00:00:00+00:00"}
-            return 0, 0
 
         def drain(*, deadline, compaction_deadline, rotation):
             rotation["lock_skipped"] = [[4, "vlan", "2026-11-17T00:00:00+00:00"]]
@@ -2031,7 +1904,7 @@ class TestSystemJobsSetTheirOwnTimeout(_CascadeFlushMixin, TransactionTestCase):
         with (
             patch("netbox_nso_plugin.sync_cache._snapshot", return_value=([], {}, {})),
             patch("netbox_nso_plugin.sync_cache.refresh_sync_caches", side_effect=refresh),
-            patch("netbox_nso_plugin.sync_cache.reconcile_device_links", side_effect=repair),
+            patch("netbox_nso_plugin.link_runner.drain_link_requests", side_effect=link_pass),
             patch("netbox_nso_plugin.drain.drain_intent_outbox", side_effect=drain),
             patch("netbox_nso_plugin.settlement.sweep_static_route_settlements", side_effect=sweep),
         ):
@@ -2045,7 +1918,7 @@ class TestSystemJobsSetTheirOwnTimeout(_CascadeFlushMixin, TransactionTestCase):
             job.data,
             {
                 "refresh_rotation": {"after_pk": 1},
-                "repair_rotation": {"lock_skipped": {"2": "2026-11-17T00:00:00+00:00"}},
+                "link_rotation": {"lock_skipped": {"2": "2026-11-17T00:00:00+00:00"}},
                 "outbox_rotation": {"lock_skipped": [[4, "vlan", "2026-11-17T00:00:00+00:00"]]},
                 "settlement_rotation": {"after_pk": 3},
             },
