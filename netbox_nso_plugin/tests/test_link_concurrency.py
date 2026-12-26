@@ -132,6 +132,22 @@ class TestHolderSetupTimeout(_ConcurrencyCase):
             self.assertIsInstance(blocked.error, OperationalError)
             self.assertIn("canceling statement due to user request", str(blocked.error))
 
+    def test_a_lock_wait_that_starts_after_the_setup_timeout(self):
+        row = manage(make_device("hold", 3), instance=self.instance, name="hold-3")
+
+        def late_lock_wait():
+            # The holder's setup gives up after 15 s; this lock wait starts after that.
+            time.sleep(16)
+            list(NSODeviceManagement.objects.select_for_update().filter(pk=row.pk))
+
+        with HeldRowLock(row):
+            blocked = Holder(late_lock_wait)
+            with self.assertRaises(AssertionError):
+                blocked.__enter__()
+            self.assertFalse(blocked.thread.is_alive(), "the late lock wait outlived the setup")
+            self.assertIsInstance(blocked.error, OperationalError)
+            self.assertIn("canceling statement due to user request", str(blocked.error))
+
     def test_a_transaction_holder(self):
         row = manage(make_device("hold", 2), instance=self.instance, name="hold-2")
         with HeldRowLock(row):
