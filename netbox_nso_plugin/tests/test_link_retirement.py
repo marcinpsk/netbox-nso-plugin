@@ -9,11 +9,9 @@ so it commits between the claim and the record exactly as a concurrent operator 
 
 from __future__ import annotations
 
-import threading
 import time
 from unittest.mock import patch
 
-from django.db import connection, transaction
 from django.test import TransactionTestCase
 
 from netbox_nso_plugin import link_runner
@@ -22,7 +20,7 @@ from netbox_nso_plugin.link_runner import LinkResult, run_link
 from netbox_nso_plugin.models import NSODeviceManagement, NSOLinkRetirement, NSOProvisionTombstone
 
 from ._link_adapter import LinkAdapter
-from ._link_case import BehindClock, deadline, make_device, make_instance, manage
+from ._link_case import BehindClock, deadline, make_device, make_instance, manage, slow_first_clock_answer
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
 
@@ -212,24 +210,11 @@ class TestManagementRetirement(_LinkPassCase):
         run_link(second.pk, deadline=deadline())
         NSODeviceManagement.objects.get(pk=self.row.pk).delete()
         NSODeviceManagement.objects.get(pk=second.pk).delete()
+        from ._outbox_case import HeldRowLock
+
         head, other = NSOLinkRetirement.objects.order_by("link_seq")
         self.assertEqual(other.netbox_device_id, self.other.pk)
-        locked, release = threading.Event(), threading.Event()
-
-        def hold():
-            try:
-                with transaction.atomic():
-                    list(NSOLinkRetirement.objects.select_for_update().filter(pk=head.pk))
-                    locked.set()
-                    release.wait(15)
-            finally:
-                connection.close()
-
-        holder = threading.Thread(target=hold, daemon=True)
-        holder.start()
-        self.addCleanup(holder.join, 20)
-        self.addCleanup(release.set)
-        self.assertTrue(locked.wait(10))
+        self.enterContext(HeldRowLock(head))
         return head, other
 
     def test_a_locked_retirement_moves_behind_the_others_in_the_next_pass(self):
@@ -288,15 +273,17 @@ class TestManagementRetirement(_LinkPassCase):
         with (
             # A skew between the hosts must not move the skip before the attempt.
             patch.object(link_runner, "datetime", BehindClock),
+            # A slow answer to the pass start clock read must not move the skip before the attempt.
+            patch.object(link_runner, "_db_clock", side_effect=slow_first_clock_answer()),
             HeldRowLock(other),
             self.assertLogs("netbox_nso_plugin", "WARNING"),
         ):
-            link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
+            link_runner._run_due_retirements(time.monotonic() + 30, link_runner.RetirementBudget(), rotation)
         self.assertEqual(list(rotation["retirement_skipped"]), [str(other.pk)])
         self.adapter.busy_retirements.clear()
         NSOLinkRetirement.objects.filter(pk=head.pk).update(retry_at=None)
         sent = len(self.adapter.requests)
-        link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
+        link_runner._run_due_retirements(time.monotonic() + 30, link_runner.RetirementBudget(), rotation)
         order = [
             int(_LINK_URL.search(request["path"]).group(1))
             for request in self.adapter.requests[sent:]

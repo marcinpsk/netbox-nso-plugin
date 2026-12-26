@@ -99,6 +99,22 @@ class BehindClock:
             return datetime.datetime.now(tz) - datetime.timedelta(hours=1)
 
 
+def slow_first_clock_answer(seconds: float = 2):
+    """A database clock whose first answer reaches the worker *seconds* after the database read it."""
+    from netbox_nso_plugin import link_runner
+
+    real = link_runner._db_clock
+    answers = []
+
+    def read():
+        answers.append(real())
+        if len(answers) == 1:
+            time.sleep(seconds)
+        return answers[-1]
+
+    return read
+
+
 def deadline(seconds: float = 30) -> float:
     return time.monotonic() + seconds
 

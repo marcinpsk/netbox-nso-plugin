@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.db import connection, transaction
@@ -29,6 +30,7 @@ from ._link_case import (
     make_instance,
     manage,
     mark_link_served,
+    slow_first_clock_answer,
 )
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
@@ -173,14 +175,16 @@ class TestOwedRows(_PassCase):
         with (
             # A skew between the hosts must not move the skip before the attempt.
             patch.object(link_runner, "datetime", BehindClock),
+            # A slow answer to the pass start clock read must not move the skip before the attempt.
+            patch.object(link_runner, "_db_clock", side_effect=slow_first_clock_answer()),
             HeldRowLock(NSODeviceManagement.objects.get(pk=second.pk)),
             self.assertLogs("netbox_nso_plugin", "WARNING"),
         ):
-            link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
+            link_runner._run_owed_links(time.monotonic() + 30, rotation, link_runner.RetirementBudget())
         self.assertEqual(list(rotation["lock_skipped"]), [str(second.pk)])
         expire_backoff(first)
         sent = len(self.adapter.link_requests())
-        link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
+        link_runner._run_owed_links(time.monotonic() + 30, rotation, link_runner.RetirementBudget())
         order = [int(_LINK_URL.search(request["path"]).group(1)) for request in self.adapter.link_requests()[sent:]]
         self.assertEqual(order, [first.device_id, second.device_id], "the skipped row sorted before the attempt")
 
@@ -439,27 +443,36 @@ class TestDivergence(_PassCase):
 
     def hold_lock(self, statement_or_rows, seconds=15):
         """Hold a lock in another connection until cleanup; *statement_or_rows* is SQL or a queryset."""
-        locked, release = threading.Event(), threading.Event()
+        from ._outbox_case import end_waiting_holder
+
+        locked = threading.Event()
+        holder = SimpleNamespace(release=threading.Event(), pid=None)
 
         def hold():
             try:
                 with transaction.atomic():
-                    if isinstance(statement_or_rows, str):
-                        with connection.cursor() as cursor:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT pg_backend_pid()")
+                        holder.pid = cursor.fetchone()[0]
+                        if isinstance(statement_or_rows, str):
                             cursor.execute(statement_or_rows)
-                    else:
+                    if not isinstance(statement_or_rows, str):
                         list(statement_or_rows.select_for_update())
                     locked.set()
-                    release.wait(seconds)
+                    holder.release.wait(seconds)
+            except Exception:  # noqa: BLE001 (a cancelled setup; the test fails on the timeout below)
+                pass
             finally:
                 connection.close()
 
-        holder = threading.Thread(target=hold, daemon=True)
-        holder.start()
-        self.addCleanup(holder.join, seconds + 5)
-        self.addCleanup(release.set)
-        self.assertTrue(locked.wait(10))
-        return release
+        holder.thread = threading.Thread(target=hold, daemon=True)
+        holder.thread.start()
+        self.addCleanup(holder.thread.join, seconds + 5)
+        self.addCleanup(holder.release.set)
+        if not locked.wait(10):
+            end_waiting_holder(holder)
+            self.fail("the lock holder never took its lock")
+        return holder.release
 
     def test_a_locked_divergent_row_uses_little_of_the_pass_budget(self):
         """Inside the job's 30 s lock bound, the pass still skips a locked divergent row after a short wait."""

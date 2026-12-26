@@ -205,8 +205,9 @@ class _PassClock:
     """
 
     def __init__(self):
-        self.start = _db_clock()
+        # Before the read: a slow answer then moves a stamp later, never earlier than the database time.
         self._read_at = time.monotonic()
+        self.start = _db_clock()
 
     def now(self) -> datetime.datetime:
         return self.start + datetime.timedelta(seconds=time.monotonic() - self._read_at)
