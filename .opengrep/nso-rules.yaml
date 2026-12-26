@@ -1528,3 +1528,24 @@ rules:
               ...
     paths:
       include: ["netbox_nso_plugin/views.py", "netbox_nso_plugin/management/commands/*.py"]
+  - id: nso-rotation-skip-kept-at-each-skip
+    languages: [python]
+    severity: ERROR
+    message: A pass writes its rotation right after each skip, as drain.keep_skips does, so that the run's timeout recovery records a skip taken before the alarm.
+    patterns:
+      - pattern: $SKIPPED[$KEY] = $AT
+      - metavariable-regex:
+          metavariable: $SKIPPED
+          regex: ^skipped$
+      - pattern-inside: |
+          for $X in $ITER:
+              ...
+      - pattern-not-inside: |
+          $SKIPPED[$KEY] = $AT
+          $KEEP()
+      - pattern-not-inside: |
+          def $F(...):
+              $SKIPPED[$KEY] = $AT
+              ...
+    paths:
+      include: ["netbox_nso_plugin/*.py"]

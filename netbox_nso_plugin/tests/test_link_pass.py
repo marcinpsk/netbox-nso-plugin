@@ -511,6 +511,36 @@ class TestDivergence(_PassCase):
         one_pass()
         self.assertGreater(NSODeviceManagement.objects.get(pk=other.pk).link_requested, before)
 
+    def test_a_lock_skip_stays_in_the_rotation_when_a_later_row_overruns(self):
+        """The run's timeout recovery records the skip taken before the alarm, and the interrupted row."""
+        from netbox_nso_plugin.jobs import _RunTimedOut
+
+        from ._outbox_case import short_lock_timeout
+
+        [other] = self.rows(1, "div-overrun")
+        run_link(other.pk, deadline=deadline())
+        self.assertLess(self.row.pk, other.pk)
+        self.hold_lock(NSODeviceManagement.objects.filter(pk=self.row.pk))
+        # The skipped lock wait leaves the scan time for the next row.
+        short_lock_timeout(self, "1s")
+        real_request = link_runner.request_divergent_link
+
+        def request_or_overrun(row, **kwargs):
+            if row.pk == other.pk:
+                # RQ's alarm, as the job's timeout handler raises it.
+                raise _RunTimedOut
+            return real_request(row, **kwargs)
+
+        rotation = {}
+        rows = list(NSODeviceManagement.objects.select_related("nso_instance").order_by("pk"))
+        with (
+            patch.object(link_runner, "request_divergent_link", side_effect=request_or_overrun),
+            self.assertLogs("netbox_nso_plugin.jobs", "WARNING"),
+            self.assertRaises(_RunTimedOut),
+        ):
+            link_runner.drain_link_requests((rows, None, {}), deadline=time.monotonic() + 10, rotation=rotation)
+        self.assertEqual(sorted(rotation["divergence_skipped"]), sorted([str(self.row.pk), str(other.pk)]))
+
     def test_locked_divergent_rows_leave_the_pass_time_for_owed_links(self):
         """The divergence scan uses at most its share of the pass, so an owed link still runs."""
         locked = [self.row]

@@ -1061,9 +1061,9 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float, rotatio
     *rows* were read before the inventory, so a link served after the inventory read keeps its newer
     request number, and the conditional request leaves that row alone. A row whose lock wait timed
     out moves behind the others in the next pass (``rotation["divergence_skipped"]``), so locked rows
-    cannot hold the rest of the scan on every pass.
+    cannot hold the rest of the scan on every pass. So does a row that the run's timeout interrupts.
     """
-    from .jobs import skipped_on_lock_timeout
+    from .jobs import _RunTimedOut, skipped_on_lock_timeout
 
     requested = 0
     served = [
@@ -1071,9 +1071,15 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float, rotatio
         for row in rows
         if not row.onboard_status and not row.link_claim_token and row.link_served == row.link_requested
     ]
+    current = {row.pk for row in served}
     skipped = {
         int(pk): datetime.datetime.fromisoformat(at) for pk, at in rotation.get("divergence_skipped", {}).items()
     }
+
+    def keep_skips():
+        # Also at each skip, so that the run's timeout recovery records it.
+        rotation["divergence_skipped"] = {str(pk): at.isoformat() for pk, at in skipped.items() if pk in current}
+
     for row in sorted(served, key=lambda row: (skipped.get(row.pk, _NEVER), row.pk)):
         if current_adapter_device(row, devices_by_owner) is not None:
             continue
@@ -1081,13 +1087,18 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float, rotatio
             logger.info("Link pass stopped its divergence check at its deadline")
             break
         finished = False
-        with skipped_on_lock_timeout(f"Link pass skipped management row {row.pk}"):
-            requested += int(request_divergent_link(row, deadline=deadline))
-            finished = True
+        try:
+            with skipped_on_lock_timeout(f"Link pass skipped management row {row.pk}"):
+                requested += int(request_divergent_link(row, deadline=deadline))
+                finished = True
+        except _RunTimedOut:
+            skipped[row.pk] = datetime.datetime.now(datetime.UTC)
+            keep_skips()
+            raise
         if not finished:
             skipped[row.pk] = datetime.datetime.now(datetime.UTC)
-    current = {row.pk for row in served}
-    rotation["divergence_skipped"] = {str(pk): at.isoformat() for pk, at in skipped.items() if pk in current}
+            keep_skips()
+    keep_skips()
     return requested
 
 
@@ -1095,9 +1106,9 @@ def _run_due_retirements(deadline: float, budget: RetirementBudget, rotation: di
     """Run the head retirement of each row and every orphan retirement, least recently attempted first.
 
     A retirement whose lock wait timed out moves behind the others in the next pass
-    (``rotation["retirement_skipped"]``).
+    (``rotation["retirement_skipped"]``). So does a retirement that the run's timeout interrupts.
     """
-    from .jobs import skipped_on_lock_timeout
+    from .jobs import _RunTimedOut, skipped_on_lock_timeout
     from .models import NSOLinkRetirement
 
     now = _db_clock()
@@ -1112,9 +1123,15 @@ def _run_due_retirements(deadline: float, budget: RetirementBudget, rotation: di
         if not (retirement.claim_token and retirement.claimed_at is not None and retirement.claimed_at > stale_lease)
         and not (retirement.retry_at is not None and retirement.retry_at > now)
     ]
+    current = {retirement.pk for retirement in heads.values()}
     skipped = {
         int(pk): datetime.datetime.fromisoformat(at) for pk, at in rotation.get("retirement_skipped", {}).items()
     }
+
+    def keep_skips():
+        # Also at each skip, so that the run's timeout recovery records it.
+        rotation["retirement_skipped"] = {str(pk): at.isoformat() for pk, at in skipped.items() if pk in current}
+
     due.sort(
         key=lambda retirement: (
             max(retirement.attempted_at or _NEVER, skipped.get(retirement.pk, _NEVER)),
@@ -1126,13 +1143,18 @@ def _run_due_retirements(deadline: float, budget: RetirementBudget, rotation: di
         if budget.left <= 0 or time.monotonic() >= deadline:
             break
         finished = False
-        with skipped_on_lock_timeout(f"Link pass skipped retirement {retirement.pk}"):
-            completed += int(run_retirement(retirement.pk, deadline=deadline, budget=budget).complete)
-            finished = True
+        try:
+            with skipped_on_lock_timeout(f"Link pass skipped retirement {retirement.pk}"):
+                completed += int(run_retirement(retirement.pk, deadline=deadline, budget=budget).complete)
+                finished = True
+        except _RunTimedOut:
+            skipped[retirement.pk] = now
+            keep_skips()
+            raise
         if not finished:
             skipped[retirement.pk] = now
-    current = {retirement.pk for retirement in heads.values()}
-    rotation["retirement_skipped"] = {str(pk): at.isoformat() for pk, at in skipped.items() if pk in current}
+            keep_skips()
+    keep_skips()
     return completed
 
 

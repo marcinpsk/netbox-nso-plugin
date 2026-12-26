@@ -205,10 +205,8 @@ class TestManagementRetirement(_LinkPassCase):
                 self.assertIsNotNone(current.retry_at)
                 self.assertNotEqual(current.last_error, "")
 
-    def test_a_locked_retirement_moves_behind_the_others_in_the_next_pass(self):
-        """A retirement whose lock wait timed out does not hold the first place of the next pass."""
-        from netbox_nso_plugin.jobs import lock_waits_until
-
+    def _lock_the_head_retirement(self):
+        """Retire two rows, hold the row lock of the first retirement until cleanup, and return both."""
         second = manage(self.other, instance=self.instance, name="ret-node-2")
         run_link(second.pk, deadline=deadline())
         NSODeviceManagement.objects.get(pk=self.row.pk).delete()
@@ -231,6 +229,13 @@ class TestManagementRetirement(_LinkPassCase):
         self.addCleanup(holder.join, 20)
         self.addCleanup(release.set)
         self.assertTrue(locked.wait(10))
+        return head, other
+
+    def test_a_locked_retirement_moves_behind_the_others_in_the_next_pass(self):
+        """A retirement whose lock wait timed out does not hold the first place of the next pass."""
+        from netbox_nso_plugin.jobs import lock_waits_until
+
+        head, _other = self._lock_the_head_retirement()
         rotation = {}
 
         def one_pass():
@@ -244,6 +249,34 @@ class TestManagementRetirement(_LinkPassCase):
         one_pass()
         self.assertEqual(self.adapter.owned(self.other.pk), [], "the other retirement ran first")
         self.assertEqual(list(NSOLinkRetirement.objects.values_list("pk", flat=True)), [head.pk])
+
+    def test_a_lock_skip_stays_in_the_rotation_when_a_later_retirement_overruns(self):
+        """The run's timeout recovery records the skip taken before the alarm, and the interrupted retirement."""
+        from unittest.mock import patch
+
+        from netbox_nso_plugin.jobs import _RunTimedOut
+
+        from ._outbox_case import short_lock_timeout
+
+        head, other = self._lock_the_head_retirement()
+        # The skipped lock wait leaves the pass time for the next retirement.
+        short_lock_timeout(self, "1s")
+        real_run_retirement = link_runner.run_retirement
+
+        def run_or_overrun(retirement_id, **kwargs):
+            if retirement_id == other.pk:
+                # RQ's alarm, as the job's timeout handler raises it.
+                raise _RunTimedOut
+            return real_run_retirement(retirement_id, **kwargs)
+
+        rotation = {}
+        with (
+            patch.object(link_runner, "run_retirement", side_effect=run_or_overrun),
+            self.assertLogs("netbox_nso_plugin.jobs", "WARNING"),
+            self.assertRaises(_RunTimedOut),
+        ):
+            link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 10, rotation=rotation)
+        self.assertEqual(sorted(rotation["retirement_skipped"]), sorted([str(head.pk), str(other.pk)]))
 
 
 class TestOrphanPass(_LinkPassCase):

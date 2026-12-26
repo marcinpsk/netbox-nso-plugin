@@ -4200,3 +4200,29 @@ def operator_link_attempt(link_runner, management_pk, deadline):
             return link_runner.run_link(management_pk, deadline=deadline)
     except OperationalError:
         raise
+
+
+def pass_skips_a_row(rotation, due, now):
+    def keep_skips():
+        rotation["retirement_skipped"] = dict(skipped)
+
+    def skip(pk):
+        # ok: nso-rotation-skip-kept-at-each-skip
+        skipped[pk] = now
+        rotation["lock_skipped"] = dict(skipped)
+
+    for retirement in due:
+        try:
+            run_retirement(retirement)
+        except _RunTimedOut:
+            # ok: nso-rotation-skip-kept-at-each-skip
+            skipped[retirement.pk] = now
+            keep_skips()
+            raise
+        if retirement.locked:
+            # ruleid: nso-rotation-skip-kept-at-each-skip
+            skipped[retirement.pk] = now
+        for row in retirement.rows:
+            # ok: nso-rotation-skip-kept-at-each-skip
+            values[row.pk] = now
+    keep_skips()
