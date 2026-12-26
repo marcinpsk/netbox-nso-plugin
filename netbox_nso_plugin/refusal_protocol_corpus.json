@@ -926,7 +926,7 @@
     },
     {
       "name": "catalog-lag.arcos-lacp-entry-unowned",
-      "message": "device-intent: refused {\"refusals\":[{\"family\":\"lag\",\"row\":{\"subject\":\"lag\",\"key\":\"414529a3b0effefc0de3e4f1d692332090b014698d9997d9aa9444e9fa93b8ca\"},\"field\":null,\"reason\":\"ownership-conflict\",\"message_id\":\"lag.arcos-lacp-entry-unowned\",\"message\":\"The device holds an LACP entry for this bundle that the service does not own. A static bundle cannot land while that entry exists, and the service does not remove it.\",\"related\":null}]}",
+      "message": "device-intent: refused {\"refusals\":[{\"family\":\"lag\",\"row\":{\"subject\":\"lag\",\"key\":\"414529a3b0effefc0de3e4f1d692332090b014698d9997d9aa9444e9fa93b8ca\"},\"field\":null,\"reason\":\"ownership-conflict\",\"message_id\":\"lag.arcos-lacp-entry-unowned\",\"message\":\"The device has an oc-lacp entry for this bundle that the service does not remove, and the lag-type of the bundle is not STATIC. Set lag-type STATIC on the device, or remove the oc-lacp entry. Then sync and apply.\",\"related\":null}]}",
       "refusals": [
         {
           "family": "lag",
@@ -937,7 +937,7 @@
           "field": null,
           "reason": "ownership-conflict",
           "message_id": "lag.arcos-lacp-entry-unowned",
-          "message": "The device holds an LACP entry for this bundle that the service does not own. A static bundle cannot land while that entry exists, and the service does not remove it.",
+          "message": "The device has an oc-lacp entry for this bundle that the service does not remove, and the lag-type of the bundle is not STATIC. Set lag-type STATIC on the device, or remove the oc-lacp entry. Then sync and apply.",
           "related": null
         }
       ]
