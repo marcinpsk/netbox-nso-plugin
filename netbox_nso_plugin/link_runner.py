@@ -1093,6 +1093,8 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float, rotatio
     for row in sorted(served, key=lambda row: (skipped.get(row.pk, _NEVER), row.pk)):
         if current_adapter_device(row, devices_by_owner) is not None:
             continue
+        # Before the deadline check: a skip of this attempt takes this time, on the clock of the attempt stamps.
+        started = _db_clock()
         if time.monotonic() >= deadline:
             logger.info("Link pass stopped its divergence check at its deadline")
             break
@@ -1102,11 +1104,11 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float, rotatio
                 requested += int(request_divergent_link(row, deadline=deadline))
                 finished = True
         except _RunTimedOut:
-            skipped[row.pk] = datetime.datetime.now(datetime.UTC)
+            skipped[row.pk] = started
             keep_skips()
             raise
         if not finished:
-            skipped[row.pk] = datetime.datetime.now(datetime.UTC)
+            skipped[row.pk] = started
             keep_skips()
     keep_skips()
     return requested
@@ -1150,10 +1152,10 @@ def _run_due_retirements(deadline: float, budget: RetirementBudget, rotation: di
     )
     completed = 0
     for retirement in due:
+        # Before the deadline check: a skip of this attempt takes this time, on the clock of the attempt stamps.
+        started = _db_clock()
         if budget.left <= 0 or time.monotonic() >= deadline:
             break
-        # A skip takes the database time at its attempt's start: it sorts after the earlier attempts of this pass.
-        started = _db_clock()
         finished = False
         try:
             with skipped_on_lock_timeout(f"Link pass skipped retirement {retirement.pk}"):
@@ -1192,11 +1194,11 @@ def _run_owed_links(deadline: float, rotation: dict, budget: RetirementBudget) -
 
     linked = 0
     for index, (pk, _attempted_at) in enumerate(ordered):
+        # Before the deadline check: a skip of this attempt takes this time, on the clock of the attempt stamps.
+        started = _db_clock()
         if index >= MAX_LINK_RUNS_PER_RUN or time.monotonic() >= deadline:
             logger.info("Link pass deferred %d owed rows to the next run", len(ordered) - index)
             break
-        # A skip takes the database time at its attempt's start: it sorts after the earlier attempts of this pass.
-        started = _db_clock()
         try:
             run = run_link(pk, deadline=deadline, budget=budget)
         except _RunTimedOut:

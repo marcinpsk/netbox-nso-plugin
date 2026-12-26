@@ -23,6 +23,7 @@ from ._link_case import (
     BehindClock,
     Gate,
     Worker,
+    clock_that_spends_the_deadline,
     deadline,
     expire_backoff,
     make_device,
@@ -143,6 +144,15 @@ class TestOwedRows(_PassCase):
         self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_owed)
         tick()
         self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_ready)
+
+    def test_no_owed_link_starts_after_its_clock_read_spends_the_deadline(self):
+        """The pass reads the skip clock before its deadline check, so a slow read cannot start a late attempt."""
+        [row] = self.rows(1, "owed-late")
+        pass_deadline = time.monotonic() + 2
+        with patch.object(link_runner, "_db_clock", side_effect=clock_that_spends_the_deadline(pass_deadline)):
+            link_runner._run_owed_links(pass_deadline, {}, link_runner.RetirementBudget())
+        self.assertIsNone(NSODeviceManagement.objects.get(pk=row.pk).adapter_link_attempted_at)
+        self.assertEqual(self.adapter.link_requests(), [])
 
     def test_a_lock_skip_sorts_after_an_earlier_attempt_of_the_same_pass(self):
         """A skip carries its own time, so a row attempted before it in the pass runs first in the next pass."""
@@ -543,6 +553,32 @@ class TestDivergence(_PassCase):
         self.assertIn(str(self.row.pk), rotation["divergence_skipped"])
         one_pass()
         self.assertGreater(NSODeviceManagement.objects.get(pk=other.pk).link_requested, before)
+
+    def test_a_skip_from_a_worker_behind_the_database_does_not_jump_an_older_skip(self):
+        """Skips carry the database time, so a worker whose clock runs behind cannot move its skip first."""
+        from ._outbox_case import HeldRowLock, short_lock_timeout
+
+        [other] = self.rows(1, "div-skew")
+        run_link(other.pk, deadline=deadline())
+        self.assertLess(self.row.pk, other.pk)
+        # Another worker skipped the other row half an hour ago.
+        older = link_runner._db_clock() - datetime.timedelta(minutes=30)
+        rotation = {"divergence_skipped": {str(other.pk): older.isoformat()}}
+        rows = list(NSODeviceManagement.objects.select_related("nso_instance").order_by("pk"))
+        by_owner = link_runner.index_by_owner(self.adapter.inventory())
+        by_owner.pop(self.row.device_id)
+        short_lock_timeout(self, "1s")
+        with (
+            patch.object(link_runner, "datetime", BehindClock),
+            HeldRowLock(NSODeviceManagement.objects.get(pk=self.row.pk)),
+            self.assertLogs("netbox_nso_plugin.jobs", "WARNING"),
+        ):
+            link_runner._request_divergent(rows, by_owner, deadline=time.monotonic() + 10, rotation=rotation)
+        self.assertEqual(sorted(rotation["divergence_skipped"]), sorted([str(self.row.pk), str(other.pk)]))
+        with patch.object(link_runner, "request_divergent_link", wraps=link_runner.request_divergent_link) as requested:
+            link_runner._request_divergent(rows, {}, deadline=time.monotonic() + 10, rotation=rotation)
+        order = [call.args[0].pk for call in requested.call_args_list]
+        self.assertEqual(order, [other.pk, self.row.pk], "the newer skip sorted before the older one")
 
     def test_a_lock_skip_stays_in_the_rotation_when_a_later_row_overruns(self):
         """The run's timeout recovery records the skip taken before the alarm, and the interrupted row."""
