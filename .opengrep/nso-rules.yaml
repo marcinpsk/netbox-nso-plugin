@@ -1540,9 +1540,14 @@ rules:
       - pattern-inside: |
           for $X in $ITER:
               ...
-      - pattern-not-inside: |
-          $SKIPPED[$KEY] = $AT
-          $KEEP()
+      - pattern-not-inside:
+          patterns:
+            - pattern-inside: |
+                $SKIPPED[$KEY] = $AT
+                $KEEP()
+            - metavariable-regex:
+                metavariable: $KEEP
+                regex: '^keep_skips$'
       - pattern-not-inside: |
           def $F(...):
               $SKIPPED[$KEY] = $AT

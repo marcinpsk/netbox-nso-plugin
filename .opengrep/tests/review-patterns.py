@@ -4222,6 +4222,10 @@ def pass_skips_a_row(rotation, due, now):
         if retirement.locked:
             # ruleid: nso-rotation-skip-kept-at-each-skip
             skipped[retirement.pk] = now
+        if retirement.diverged:
+            # ruleid: nso-rotation-skip-kept-at-each-skip
+            skipped[retirement.pk] = now
+            log_progress()
         for row in retirement.rows:
             # ok: nso-rotation-skip-kept-at-each-skip
             values[row.pk] = now
