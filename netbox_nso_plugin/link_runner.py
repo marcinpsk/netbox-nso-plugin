@@ -198,6 +198,20 @@ def _db_clock():
         return cursor.fetchone()[0]
 
 
+class _PassClock:
+    """The database clock, read once at the start of a pass and carried on by this host's monotonic clock.
+
+    A skip stamp then uses the clock of the attempt stamps without a query, also in the run's timeout handler.
+    """
+
+    def __init__(self):
+        self.start = _db_clock()
+        self._read_at = time.monotonic()
+
+    def now(self) -> datetime.datetime:
+        return self.start + datetime.timedelta(seconds=time.monotonic() - self._read_at)
+
+
 def allocate_link_seq() -> int:
     """Return the next link sequence value. Values strictly increase and are never reused."""
     with connection.cursor() as cursor:
@@ -1082,6 +1096,7 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float, rotatio
         if not row.onboard_status and not row.link_claim_token and row.link_served == row.link_requested
     ]
     current = {row.pk for row in served}
+    clock = _PassClock()
     skipped = {
         int(pk): datetime.datetime.fromisoformat(at) for pk, at in rotation.get("divergence_skipped", {}).items()
     }
@@ -1093,8 +1108,6 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float, rotatio
     for row in sorted(served, key=lambda row: (skipped.get(row.pk, _NEVER), row.pk)):
         if current_adapter_device(row, devices_by_owner) is not None:
             continue
-        # Before the deadline check: a skip of this attempt takes this time, on the clock of the attempt stamps.
-        started = _db_clock()
         if time.monotonic() >= deadline:
             logger.info("Link pass stopped its divergence check at its deadline")
             break
@@ -1104,11 +1117,11 @@ def _request_divergent(rows, devices_by_owner: dict, *, deadline: float, rotatio
                 requested += int(request_divergent_link(row, deadline=deadline))
                 finished = True
         except _RunTimedOut:
-            skipped[row.pk] = started
+            skipped[row.pk] = clock.now()
             keep_skips()
             raise
         if not finished:
-            skipped[row.pk] = started
+            skipped[row.pk] = clock.now()
             keep_skips()
     keep_skips()
     return requested
@@ -1123,7 +1136,8 @@ def _run_due_retirements(deadline: float, budget: RetirementBudget, rotation: di
     from .jobs import _RunTimedOut, skipped_on_lock_timeout
     from .models import NSOLinkRetirement
 
-    now = _db_clock()
+    clock = _PassClock()
+    now = clock.start
     stale_lease = now - LINK_LEASE
     heads = {}
     for retirement in NSOLinkRetirement.objects.order_by("link_seq"):
@@ -1152,8 +1166,6 @@ def _run_due_retirements(deadline: float, budget: RetirementBudget, rotation: di
     )
     completed = 0
     for retirement in due:
-        # Before the deadline check: a skip of this attempt takes this time, on the clock of the attempt stamps.
-        started = _db_clock()
         if budget.left <= 0 or time.monotonic() >= deadline:
             break
         finished = False
@@ -1162,11 +1174,11 @@ def _run_due_retirements(deadline: float, budget: RetirementBudget, rotation: di
                 completed += int(run_retirement(retirement.pk, deadline=deadline, budget=budget).complete)
                 finished = True
         except _RunTimedOut:
-            skipped[retirement.pk] = started
+            skipped[retirement.pk] = clock.now()
             keep_skips()
             raise
         if not finished:
-            skipped[retirement.pk] = started
+            skipped[retirement.pk] = clock.now()
             keep_skips()
     keep_skips()
     return completed
@@ -1178,7 +1190,8 @@ def _run_owed_links(deadline: float, rotation: dict, budget: RetirementBudget) -
     from .jobs import _RunTimedOut, lock_wait_timed_out
     from .models import LINK_OWED, NSODeviceManagement
 
-    now = _db_clock()
+    clock = _PassClock()
+    now = clock.start
     eligible = (
         NSODeviceManagement.objects.filter(LINK_OWED)
         .filter(Q(link_retry_at__isnull=True) | Q(link_retry_at__lte=now))
@@ -1188,26 +1201,24 @@ def _run_owed_links(deadline: float, rotation: dict, budget: RetirementBudget) -
     skipped = {int(pk): datetime.datetime.fromisoformat(at) for pk, at in rotation.get("lock_skipped", {}).items()}
     ordered = sorted(eligible, key=lambda item: (max(item[1] or _NEVER, skipped.get(item[0], _NEVER)), item[0]))
 
-    def skip(pk, at):
-        skipped[pk] = at
+    def skip(pk):
+        skipped[pk] = clock.now()
         rotation["lock_skipped"] = {str(key): at.isoformat() for key, at in skipped.items()}
 
     linked = 0
     for index, (pk, _attempted_at) in enumerate(ordered):
-        # Before the deadline check: a skip of this attempt takes this time, on the clock of the attempt stamps.
-        started = _db_clock()
         if index >= MAX_LINK_RUNS_PER_RUN or time.monotonic() >= deadline:
             logger.info("Link pass deferred %d owed rows to the next run", len(ordered) - index)
             break
         try:
             run = run_link(pk, deadline=deadline, budget=budget)
         except _RunTimedOut:
-            skip(pk, started)
+            skip(pk)
             raise
         except OperationalError as exc:
             if not lock_wait_timed_out(exc):
                 raise
-            skip(pk, started)
+            skip(pk)
             logger.warning("Link pass skipped management row %s: its lock wait timed out", pk)
             continue
         linked += int(run.result is LinkResult.LINKED and run.recorded)

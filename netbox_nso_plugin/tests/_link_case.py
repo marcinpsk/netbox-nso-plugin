@@ -99,22 +99,6 @@ class BehindClock:
             return datetime.datetime.now(tz) - datetime.timedelta(hours=1)
 
 
-def clock_that_spends_the_deadline(pass_deadline: float):
-    """A database clock whose second read lasts past *pass_deadline*, as a slow round trip under load does."""
-    from netbox_nso_plugin import link_runner
-
-    real = link_runner._db_clock
-    calls = []
-
-    def read():
-        calls.append(1)
-        if len(calls) == 2:
-            time.sleep(max(0.0, pass_deadline - time.monotonic()) + 0.1)
-        return real()
-
-    return read
-
-
 def deadline(seconds: float = 30) -> float:
     return time.monotonic() + seconds
 

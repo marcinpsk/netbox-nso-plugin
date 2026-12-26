@@ -22,7 +22,7 @@ from netbox_nso_plugin.link_runner import LinkResult, run_link
 from netbox_nso_plugin.models import NSODeviceManagement, NSOLinkRetirement, NSOProvisionTombstone
 
 from ._link_adapter import LinkAdapter
-from ._link_case import BehindClock, clock_that_spends_the_deadline, deadline, make_device, make_instance, manage
+from ._link_case import BehindClock, deadline, make_device, make_instance, manage
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
 
@@ -251,14 +251,26 @@ class TestManagementRetirement(_LinkPassCase):
         self.assertEqual(self.adapter.owned(self.other.pk), [], "the other retirement ran first")
         self.assertEqual(list(NSOLinkRetirement.objects.values_list("pk", flat=True)), [head.pk])
 
-    def test_no_retirement_starts_after_its_clock_read_spends_the_deadline(self):
-        """The pass reads the skip clock before its deadline check, so a slow read cannot start a late attempt."""
+    def test_a_pass_of_locked_retirements_reads_the_database_clock_once(self):
+        """Skip stamps carry the clock of the pass start, so no skip and no deadline check adds a query."""
+        from ._outbox_case import HeldRowLock, short_lock_timeout
+
+        second = manage(self.other, instance=self.instance, name="ret-node-2")
+        run_link(second.pk, deadline=deadline())
         NSODeviceManagement.objects.get(pk=self.row.pk).delete()
-        [retirement] = NSOLinkRetirement.objects.all()
-        pass_deadline = time.monotonic() + 2
-        with patch.object(link_runner, "_db_clock", side_effect=clock_that_spends_the_deadline(pass_deadline)):
-            link_runner._run_due_retirements(pass_deadline, link_runner.RetirementBudget(), {})
-        self.assertIsNone(NSOLinkRetirement.objects.get(pk=retirement.pk).attempted_at)
+        NSODeviceManagement.objects.get(pk=second.pk).delete()
+        head, other = NSOLinkRetirement.objects.order_by("link_seq")
+        short_lock_timeout(self, "1s")
+        rotation = {}
+        with (
+            HeldRowLock(head),
+            HeldRowLock(other),
+            patch.object(link_runner, "_db_clock", wraps=link_runner._db_clock) as clock,
+            self.assertLogs("netbox_nso_plugin.jobs", "WARNING"),
+        ):
+            link_runner._run_due_retirements(time.monotonic() + 30, link_runner.RetirementBudget(), rotation)
+        self.assertEqual(sorted(rotation["retirement_skipped"]), sorted([str(head.pk), str(other.pk)]))
+        self.assertEqual(clock.call_count, 1)
 
     def test_a_lock_skip_sorts_after_an_earlier_attempt_of_the_same_pass(self):
         """A skip carries its own time, so a retirement attempted before it in the pass runs first next time."""
