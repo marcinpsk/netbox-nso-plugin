@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import datetime
 import threading
 import time
 
@@ -84,6 +85,18 @@ def expire_backoff(management) -> None:
     from netbox_nso_plugin.models import NSODeviceManagement
 
     NSODeviceManagement.objects.filter(pk=management.pk).update(link_retry_at=None)
+
+
+class BehindClock:
+    """The datetime module of an application host whose clock runs one hour behind the database clock."""
+
+    UTC = datetime.UTC
+    timedelta = datetime.timedelta
+
+    class datetime(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.datetime.now(tz) - datetime.timedelta(hours=1)
 
 
 def deadline(seconds: float = 30) -> float:

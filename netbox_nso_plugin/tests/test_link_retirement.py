@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import threading
 import time
+from unittest.mock import patch
 
 from django.db import connection, transaction
 from django.test import TransactionTestCase
@@ -21,7 +22,7 @@ from netbox_nso_plugin.link_runner import LinkResult, run_link
 from netbox_nso_plugin.models import NSODeviceManagement, NSOLinkRetirement, NSOProvisionTombstone
 
 from ._link_adapter import LinkAdapter
-from ._link_case import deadline, make_device, make_instance, manage
+from ._link_case import BehindClock, deadline, make_device, make_instance, manage
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
 
@@ -263,7 +264,12 @@ class TestManagementRetirement(_LinkPassCase):
         self.adapter.busy_retirements.add(head.netbox_device_id)
         short_lock_timeout(self, "1s")
         rotation = {}
-        with HeldRowLock(other), self.assertLogs("netbox_nso_plugin", "WARNING"):
+        with (
+            # A skew between the hosts must not move the skip before the attempt.
+            patch.object(link_runner, "datetime", BehindClock),
+            HeldRowLock(other),
+            self.assertLogs("netbox_nso_plugin", "WARNING"),
+        ):
             link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
         self.assertEqual(list(rotation["retirement_skipped"]), [str(other.pk)])
         self.adapter.busy_retirements.clear()

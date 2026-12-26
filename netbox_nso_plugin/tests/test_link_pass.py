@@ -19,7 +19,17 @@ from netbox_nso_plugin.models import NSODeviceManagement, NSOFamilyReadState
 from netbox_nso_plugin.sync_cache import _snapshot
 
 from ._link_adapter import LinkAdapter
-from ._link_case import Gate, Worker, deadline, expire_backoff, make_device, make_instance, manage, mark_link_served
+from ._link_case import (
+    BehindClock,
+    Gate,
+    Worker,
+    deadline,
+    expire_backoff,
+    make_device,
+    make_instance,
+    manage,
+    mark_link_served,
+)
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
 
@@ -144,6 +154,8 @@ class TestOwedRows(_PassCase):
         short_lock_timeout(self, "1s")
         rotation = {}
         with (
+            # A skew between the hosts must not move the skip before the attempt.
+            patch.object(link_runner, "datetime", BehindClock),
             HeldRowLock(NSODeviceManagement.objects.get(pk=second.pk)),
             self.assertLogs("netbox_nso_plugin", "WARNING"),
         ):

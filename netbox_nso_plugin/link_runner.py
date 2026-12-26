@@ -1152,18 +1152,19 @@ def _run_due_retirements(deadline: float, budget: RetirementBudget, rotation: di
     for retirement in due:
         if budget.left <= 0 or time.monotonic() >= deadline:
             break
+        # A skip takes the database time at its attempt's start: it sorts after the earlier attempts of this pass.
+        started = _db_clock()
         finished = False
         try:
             with skipped_on_lock_timeout(f"Link pass skipped retirement {retirement.pk}"):
                 completed += int(run_retirement(retirement.pk, deadline=deadline, budget=budget).complete)
                 finished = True
         except _RunTimedOut:
-            skipped[retirement.pk] = datetime.datetime.now(datetime.UTC)
+            skipped[retirement.pk] = started
             keep_skips()
             raise
         if not finished:
-            # The skip time, not the pass start: an attempt earlier in this pass sorts first.
-            skipped[retirement.pk] = datetime.datetime.now(datetime.UTC)
+            skipped[retirement.pk] = started
             keep_skips()
     keep_skips()
     return completed
@@ -1185,9 +1186,8 @@ def _run_owed_links(deadline: float, rotation: dict, budget: RetirementBudget) -
     skipped = {int(pk): datetime.datetime.fromisoformat(at) for pk, at in rotation.get("lock_skipped", {}).items()}
     ordered = sorted(eligible, key=lambda item: (max(item[1] or _NEVER, skipped.get(item[0], _NEVER)), item[0]))
 
-    def skip(pk):
-        # The skip time, not the pass start: an attempt earlier in this pass sorts first.
-        skipped[pk] = datetime.datetime.now(datetime.UTC)
+    def skip(pk, at):
+        skipped[pk] = at
         rotation["lock_skipped"] = {str(key): at.isoformat() for key, at in skipped.items()}
 
     linked = 0
@@ -1195,15 +1195,17 @@ def _run_owed_links(deadline: float, rotation: dict, budget: RetirementBudget) -
         if index >= MAX_LINK_RUNS_PER_RUN or time.monotonic() >= deadline:
             logger.info("Link pass deferred %d owed rows to the next run", len(ordered) - index)
             break
+        # A skip takes the database time at its attempt's start: it sorts after the earlier attempts of this pass.
+        started = _db_clock()
         try:
             run = run_link(pk, deadline=deadline, budget=budget)
         except _RunTimedOut:
-            skip(pk)
+            skip(pk, started)
             raise
         except OperationalError as exc:
             if not lock_wait_timed_out(exc):
                 raise
-            skip(pk)
+            skip(pk, started)
             logger.warning("Link pass skipped management row %s: its lock wait timed out", pk)
             continue
         linked += int(run.result is LinkResult.LINKED and run.recorded)
