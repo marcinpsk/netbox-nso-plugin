@@ -1151,11 +1151,12 @@ def _run_due_retirements(deadline: float, budget: RetirementBudget, rotation: di
                 completed += int(run_retirement(retirement.pk, deadline=deadline, budget=budget).complete)
                 finished = True
         except _RunTimedOut:
-            skipped[retirement.pk] = now
+            skipped[retirement.pk] = datetime.datetime.now(datetime.UTC)
             keep_skips()
             raise
         if not finished:
-            skipped[retirement.pk] = now
+            # The skip time, not the pass start: an attempt earlier in this pass sorts first.
+            skipped[retirement.pk] = datetime.datetime.now(datetime.UTC)
             keep_skips()
     keep_skips()
     return completed
@@ -1178,7 +1179,8 @@ def _run_owed_links(deadline: float, rotation: dict, budget: RetirementBudget) -
     ordered = sorted(eligible, key=lambda item: (max(item[1] or _NEVER, skipped.get(item[0], _NEVER)), item[0]))
 
     def skip(pk):
-        skipped[pk] = now
+        # The skip time, not the pass start: an attempt earlier in this pass sorts first.
+        skipped[pk] = datetime.datetime.now(datetime.UTC)
         rotation["lock_skipped"] = {str(key): at.isoformat() for key, at in skipped.items()}
 
     linked = 0

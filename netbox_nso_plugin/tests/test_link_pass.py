@@ -134,6 +134,27 @@ class TestOwedRows(_PassCase):
         tick()
         self.assertTrue(NSODeviceManagement.objects.get(pk=row.pk).link_ready)
 
+    def test_a_lock_skip_sorts_after_an_earlier_attempt_of_the_same_pass(self):
+        """A skip carries its own time, so a row attempted before it in the pass runs first in the next pass."""
+        from ._link_adapter import _LINK_URL
+        from ._outbox_case import HeldRowLock, short_lock_timeout
+
+        first, second = self.rows(2, "owed-order")
+        self.adapter.refuse_next.append((503, {"error": {"code": "unavailable", "message": "down"}}))
+        short_lock_timeout(self, "1s")
+        rotation = {}
+        with (
+            HeldRowLock(NSODeviceManagement.objects.get(pk=second.pk)),
+            self.assertLogs("netbox_nso_plugin", "WARNING"),
+        ):
+            link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
+        self.assertEqual(list(rotation["lock_skipped"]), [str(second.pk)])
+        expire_backoff(first)
+        sent = len(self.adapter.link_requests())
+        link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
+        order = [int(_LINK_URL.search(request["path"]).group(1)) for request in self.adapter.link_requests()[sent:]]
+        self.assertEqual(order, [first.device_id, second.device_id], "the skipped row sorted before the attempt")
+
 
 class TestDivergence(_PassCase):
     """The one decision table is the adapter's: the plugin only asks for a link on divergence."""
@@ -524,9 +545,11 @@ class TestDivergence(_PassCase):
         # The skipped lock wait leaves the scan time for the next row.
         short_lock_timeout(self, "1s")
         real_request = link_runner.request_divergent_link
+        seen = {}
 
         def request_or_overrun(row, **kwargs):
             if row.pk == other.pk:
+                seen.update(rotation.get("divergence_skipped", {}))
                 # RQ's alarm, as the job's timeout handler raises it.
                 raise _RunTimedOut
             return real_request(row, **kwargs)
@@ -539,6 +562,7 @@ class TestDivergence(_PassCase):
             self.assertRaises(_RunTimedOut),
         ):
             link_runner.drain_link_requests((rows, None, {}), deadline=time.monotonic() + 10, rotation=rotation)
+        self.assertEqual(list(seen), [str(self.row.pk)], "the skip was not in the rotation before the next row")
         self.assertEqual(sorted(rotation["divergence_skipped"]), sorted([str(self.row.pk), str(other.pk)]))
 
     def test_locked_divergent_rows_leave_the_pass_time_for_owed_links(self):

@@ -250,6 +250,33 @@ class TestManagementRetirement(_LinkPassCase):
         self.assertEqual(self.adapter.owned(self.other.pk), [], "the other retirement ran first")
         self.assertEqual(list(NSOLinkRetirement.objects.values_list("pk", flat=True)), [head.pk])
 
+    def test_a_lock_skip_sorts_after_an_earlier_attempt_of_the_same_pass(self):
+        """A skip carries its own time, so a retirement attempted before it in the pass runs first next time."""
+        from ._link_adapter import _LINK_URL
+        from ._outbox_case import HeldRowLock, short_lock_timeout
+
+        second = manage(self.other, instance=self.instance, name="ret-node-2")
+        run_link(second.pk, deadline=deadline())
+        NSODeviceManagement.objects.get(pk=self.row.pk).delete()
+        NSODeviceManagement.objects.get(pk=second.pk).delete()
+        head, other = NSOLinkRetirement.objects.order_by("link_seq")
+        self.adapter.busy_retirements.add(head.netbox_device_id)
+        short_lock_timeout(self, "1s")
+        rotation = {}
+        with HeldRowLock(other), self.assertLogs("netbox_nso_plugin", "WARNING"):
+            link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
+        self.assertEqual(list(rotation["retirement_skipped"]), [str(other.pk)])
+        self.adapter.busy_retirements.clear()
+        NSOLinkRetirement.objects.filter(pk=head.pk).update(retry_at=None)
+        sent = len(self.adapter.requests)
+        link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 30, rotation=rotation)
+        order = [
+            int(_LINK_URL.search(request["path"]).group(1))
+            for request in self.adapter.requests[sent:]
+            if request["kind"] == "link" and request["method"] == "DELETE"
+        ]
+        self.assertEqual(order, [head.netbox_device_id, other.netbox_device_id], "the skip sorted before the attempt")
+
     def test_a_lock_skip_stays_in_the_rotation_when_a_later_retirement_overruns(self):
         """The run's timeout recovery records the skip taken before the alarm, and the interrupted retirement."""
         from unittest.mock import patch
@@ -262,9 +289,11 @@ class TestManagementRetirement(_LinkPassCase):
         # The skipped lock wait leaves the pass time for the next retirement.
         short_lock_timeout(self, "1s")
         real_run_retirement = link_runner.run_retirement
+        seen = {}
 
         def run_or_overrun(retirement_id, **kwargs):
             if retirement_id == other.pk:
+                seen.update(rotation.get("retirement_skipped", {}))
                 # RQ's alarm, as the job's timeout handler raises it.
                 raise _RunTimedOut
             return real_run_retirement(retirement_id, **kwargs)
@@ -276,6 +305,7 @@ class TestManagementRetirement(_LinkPassCase):
             self.assertRaises(_RunTimedOut),
         ):
             link_runner.drain_link_requests(([], None, None), deadline=time.monotonic() + 10, rotation=rotation)
+        self.assertEqual(list(seen), [str(head.pk)], "the skip was not in the rotation before the next attempt")
         self.assertEqual(sorted(rotation["retirement_skipped"]), sorted([str(head.pk), str(other.pk)]))
 
 
