@@ -624,8 +624,8 @@ def settlement_stall_projection(management):
     return None
 
 
-def validate_interface_errors(interfaces):
-    """Check the shape at the interface HTTP boundary; a row reports its own unreadable refusal."""
+def catalog_interface_errors(interfaces):
+    """Check the shape at the interface HTTP boundary and keep only the catalog records of each refusal."""
     if not isinstance(interfaces, list):
         return
     for interface in interfaces:
@@ -637,3 +637,6 @@ def validate_interface_errors(interfaces):
         for attr in attrs.values():
             if not isinstance(attr, dict):
                 raise refusal_contract.ContractError("invalid interface evidence")
+            error = attr.get("last_apply_error")
+            if isinstance(error, dict) and "refusals" in error:
+                attr["last_apply_error"] = {"refusals": safe_projection(error["refusals"])["causes"]}

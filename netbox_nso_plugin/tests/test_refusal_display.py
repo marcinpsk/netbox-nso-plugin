@@ -634,6 +634,116 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
             self.assertNotIn(canary, response.content.decode())
         self.assertContains(responses[0], f"{cause['reason']}: {cause['message']}")
 
+    def test_an_interface_read_stores_only_the_text_of_the_installed_catalog(self):
+        import json
+
+        from core.models import ObjectChange
+
+        canary = "placeholder-forged-secret-canary"
+        entry = MESSAGES["write-blocked"]
+        with without_commit_drain():
+            for name in ("Ethernet1", "Ethernet2"):
+                Interface.objects.create(device=self.device, name=name, type="1000base-t")
+
+        def recorded(name, message_id):
+            subject = row_ref("interface", "interface.description", (("interface", (name,)),))
+            return {
+                "family": "interface",
+                "row": {"subject": subject.subject, "key": subject.key},
+                "field": None,
+                "reason": entry.reason,
+                "message_id": message_id,
+                "message": canary,
+                "related": None,
+            }
+
+        interfaces = [
+            {
+                "name": name,
+                "attrs": {
+                    "description": {
+                        "nso_value": "placeholder",
+                        "status": "apply_failed",
+                        "last_apply_error": {
+                            "code": "refused",
+                            "message": canary,
+                            "refusals": [recorded(name, message_id)],
+                        },
+                    }
+                },
+            }
+            for name, message_id in (("Ethernet1", entry.id), ("Ethernet2", "interface.retired-cause"))
+        ]
+        documents = {
+            "interfaces-doc": {"device_id": 1558, "interfaces": interfaces},
+            "state": [],
+            "vlan-database": {"vlans": []},
+            **dict.fromkeys(
+                ("svi", "subinterface", "interface-ips", "interface-mtu", "switchport"), {"interfaces": []}
+            ),
+        }
+        original = self.adapter._handle
+
+        def handle(method, url, **kwargs):
+            endpoint = url.rsplit("/", 1)[-1]
+            if method == "GET" and endpoint in documents:
+                return make_response(200, documents[endpoint])
+            return original(method, url, **kwargs)
+
+        self.adapter._handle = handle
+        mark_link_served(self.management)
+        refresh = reverse("plugins:netbox_nso_plugin:nsodevicemanagement_refresh", args=(self.management.pk,))
+        self.assertEqual(self.client.post(refresh).status_code, 302)
+        self.assertIsNone(self.category("interface", refresh=1).context["adapter_error"])
+
+        self.management.refresh_from_db()
+        self.assertEqual(len(self.management.state_snapshot["interfaces"]), 2)
+        self.assertNotIn(canary, json.dumps(self.management.state_snapshot))
+        rows = {row.interface.name: row.last_apply_error for row in NSOInterfaceState.objects.all()}
+        self.assertEqual(
+            rows,
+            {
+                "Ethernet1": {"refusals": [{**recorded("Ethernet1", entry.id), "message": entry.text}]},
+                "Ethernet2": {"refusals": []},
+            },
+        )
+        changes = [change.postchange_data for change in ObjectChange.objects.all()]
+        self.assertIn(rows["Ethernet1"], [data.get("last_apply_error") for data in changes if data])
+        self.assertNotIn(canary, json.dumps(changes))
+        shown = {
+            row["iface"]["name"]: row["description"] for row in self.category("interface", format="json").json()["rows"]
+        }
+        self.assertEqual(shown["Ethernet1"]["refusal_text"], f"{entry.reason}: {entry.text}")
+        self.assertEqual(shown["Ethernet2"]["refusal_text"], "invalid refusal evidence")
+
+    def test_a_failed_adapter_read_is_not_reported_as_an_unreachable_adapter(self):
+        from netbox_nso_plugin import adapter_client
+
+        malformed = [{"name": "Ethernet1", "attrs": ["description"]}]
+        documents = {"interfaces": malformed, "interfaces-doc": {"interfaces": malformed}}
+        original = self.adapter._handle
+
+        def handle(method, url, **kwargs):
+            endpoint = url.rsplit("/", 1)[-1]
+            if method == "GET" and endpoint in documents:
+                return make_response(200, documents[endpoint])
+            if method == "GET" and endpoint == "1558":
+                return make_response(500, {"error": {"code": "internal_error", "message": "placeholder", "detail": {}}})
+            return original(method, url, **kwargs)
+
+        self.adapter._handle = handle
+        with self.assertRaisesMessage(adapter_client.AdapterError, "Adapter returned a malformed interface list."):
+            adapter_client.get_interfaces(1558)
+        for url, cause in (
+            (self.management.get_absolute_url(), "The NSO adapter returned an invalid response."),
+            (reverse("dcim:device_nso", args=(self.device.pk,)), "The NSO adapter request failed."),
+        ):
+            with self.subTest(url=url):
+                page = self.client.get(url)
+                self.assertContains(page, "Adapter data unavailable.")
+                self.assertContains(page, cause)
+                self.assertNotContains(page, "Adapter unreachable")
+
     def test_an_interface_read_never_shows_the_text_of_the_response(self):
         from netbox_nso_plugin import adapter_client
         from netbox_nso_plugin.template_content import _upsert_interface_states

@@ -35,6 +35,16 @@ it.each(["Execution unavailable; showing previous state.", "Refused; nothing com
   },
 );
 
+it("states the adapter's cause when the job listing cannot be read", async () => {
+  document.body.innerHTML = '<div id="nso-job-activity" data-jobs-url="/jobs/"></div>';
+  const cause = "The execution evidence of adapter job 501 is not valid.";
+  vi.stubGlobal("fetch", vi.fn(async () => ({ json: async () => ({ error: cause }) })));
+  new Function(script)();
+  const box = document.getElementById("nso-job-activity");
+  await vi.waitFor(() => expect(box.textContent).toContain(cause));
+  expect(box.textContent).toBe(`Job status unavailable: ${cause}`);
+});
+
 it("keeps an unavailable prior in-sync row in the common pending filter", () => {
   const template = readFileSync(resolve(process.cwd(),
     "netbox_nso_plugin/templates/netbox_nso_plugin/categories/_table_filter.html"), "utf8");

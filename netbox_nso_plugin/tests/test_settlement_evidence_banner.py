@@ -330,7 +330,7 @@ class TestSettlementEvidenceBanner(BGPSettlementHelpers, BGPCaptureCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(
             response.json(),
-            {"error": "The NSO adapter returned an invalid response. See the server log."},
+            {"error": "The execution evidence of adapter job 501 is not valid."},
         )
 
     def test_jobs_poll_rejects_a_listing_truncated_before_the_requested_generation(self):
@@ -346,7 +346,7 @@ class TestSettlementEvidenceBanner(BGPSettlementHelpers, BGPCaptureCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual(
             response.json(),
-            {"error": "The NSO adapter returned an invalid response. See the server log."},
+            {"error": "The execution evidence of adapter job 501 is not valid."},
         )
 
     def test_malformed_successful_apply_replays_stall_with_a_banner(self):

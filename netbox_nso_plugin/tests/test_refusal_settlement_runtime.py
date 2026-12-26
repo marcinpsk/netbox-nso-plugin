@@ -4,6 +4,7 @@
 
 import copy
 from datetime import timedelta
+from unittest.mock import patch
 from uuid import UUID
 
 from django.urls import reverse
@@ -13,6 +14,7 @@ from netbox_nso_plugin.models import NSOApplyAttempt, NSOApplyExecution
 from ._bgp_settlement import BGPSettlementHelpers
 from ._manual_capture_case import post_apply
 from ._refusal_display import EARLIER, recorded_with
+from ._settlement_observation import serve_observation
 from ._settlement_wire import generation_wire, job_wire
 from .test_apply_selector import _promoted
 from .test_durable_bgp_capture import BGPCaptureCase
@@ -322,17 +324,56 @@ class TestRefusalSettlementRuntime(BGPSettlementHelpers, BGPCaptureCase):
         self.management.refresh_from_db()
         self.assertFalse(self.management.settle_evidence_error)
 
-    def test_an_unknown_message_id_is_reported_for_its_own_job(self):
+    def test_an_unknown_message_id_does_not_stop_the_next_device_of_the_sweep(self):
         from netbox_nso_plugin.settlement import sweep_static_route_settlements
 
         self.prepare_automatic()
         self.serve_terminal_evidence(recorded_with(self.terminal(), message_id="bgp.retired-cause"))
+        stalled, handle_stalled = self.management, self.adapter._handle
+        self.use_device("placeholder-next", 1559)
+        self.prepare_automatic()
+        self.serve_terminal_evidence(recorded_with(self.terminal(), **EARLIER))
+        handle_next = self.adapter._handle
 
-        self.assertEqual(sweep_static_route_settlements(), (1, 0), "the sweep must go on to the next device")
+        def route(method, url, **kwargs):
+            next_device = kwargs["params"].get("device_id") == "1559" or "/devices/1559/" in url
+            return (handle_next if next_device else handle_stalled)(method, url, **kwargs)
 
+        self.adapter._handle = route
+
+        self.assertEqual(sweep_static_route_settlements(), (2, 0))
+
+        stalled.refresh_from_db()
+        self.assertEqual(stalled.settle_evidence_error["job_id"], 501)
+        self.assertFalse(stalled.apply_executions.filter(consumption_state="consumed").exists())
         self.management.refresh_from_db()
-        self.assertEqual(self.management.settle_evidence_error["job_id"], 501)
-        self.assertFalse(NSOApplyExecution.objects.filter(consumption_state="consumed").exists())
+        self.assertFalse(self.management.settle_evidence_error)
+        self.assertEqual(self.management.apply_executions.get().consumption_state, "consumed")
+        self.owners[1].refresh_from_db()
+        self.assertEqual(self.owners[1].status, "apply_failed")
+
+    def test_the_tab_names_the_settled_job_whose_message_id_left_the_catalog(self):
+        from netbox_nso_plugin import refusal_protocol
+        from netbox_nso_plugin.settlement import consume_static_route_settlements
+
+        self.prepare_automatic()
+        self.serve_terminal_evidence(self.terminal())
+        consume_static_route_settlements(self.management)
+        certificate = NSOApplyExecution.objects.values().get()
+        self.assertEqual(certificate["consumption_state"], "consumed")
+        serve_observation(self)
+        retired = {name: entry for name, entry in refusal_protocol.MESSAGES.items() if name != "write-blocked"}
+        with patch.object(refusal_protocol, "MESSAGES", retired):
+            self.assertTrue(consume_static_route_settlements(self.management).stalled)
+            jobs = self.client.get(reverse("plugins:netbox_nso_plugin:device_nso_jobs", args=(self.device.pk,)))
+            tab = self.client.get(reverse("dcim:device_nso", args=(self.device.pk,)))
+
+        self.assertEqual(jobs.status_code, 502)
+        self.assertEqual(jobs.json(), {"error": "The execution evidence of adapter job 501 is not valid."})
+        self.assertContains(tab, "Settlement is paused.")
+        self.assertContains(tab, "Adapter job 501")
+        self.assertContains(tab, "This job already has a recorded settlement outcome.")
+        self.assertEqual(NSOApplyExecution.objects.values().get(), certificate)
 
     def test_malformed_feed_identity_cannot_settle_or_advance_the_cursor(self):
         from netbox_nso_plugin.durable_capture import mapping_epoch

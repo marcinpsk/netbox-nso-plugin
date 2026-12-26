@@ -517,7 +517,7 @@ class TestDeviceJobsBlockedRemovals(BlockedRemovalTestBase):
             expected_status=502,
         )
 
-        self.assertEqual(data["error"], "The NSO adapter returned an invalid response. See the server log.")
+        self.assertEqual(data["error"], "The execution evidence of adapter job 501 is not valid.")
 
     def test_a_non_integer_job_id_is_rejected(self):
         with patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_ADAPTER_CFG):

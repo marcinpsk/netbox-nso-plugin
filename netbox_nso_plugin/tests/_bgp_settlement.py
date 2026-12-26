@@ -63,7 +63,9 @@ class BGPSettlementHelpers:
         }
         drain.drain_intent_outbox()
         self.attempt = NSOApplyAttempt.objects.get(
-            trigger_kind="push", overlay_snapshots__model_label=self.owners[0]._meta.label_lower
+            management=self.management,
+            trigger_kind="push",
+            overlay_snapshots__model_label=self.owners[0]._meta.label_lower,
         )
 
     def terminal(self, refused=1, *, disposition=None):
@@ -178,6 +180,7 @@ class BGPSettlementHelpers:
 
         adapter_client.reset_session()
         original = self.adapter._handle
+        device_id = self.management.adapter_device_id
         self.evidence_requests = []
         feed_requests = 0
 
@@ -191,7 +194,7 @@ class BGPSettlementHelpers:
                 job = {
                     "id": generation["carrier_job_id"],
                     "type": "apply",
-                    "device_id": self.management.adapter_device_id,
+                    "device_id": device_id,
                     "status": generation["carrier_job_status"],
                     "result": generation["carrier_job_result"],
                     "row_outcomes": generation["row_outcomes"],
@@ -204,13 +207,13 @@ class BGPSettlementHelpers:
                     "heartbeat_at": None,
                     "settle_seq": settle_seq,
                 }
-                after = int(kwargs["params"]["after_settle_seq"])
+                after = int(kwargs["params"].get("after_settle_seq", 0))
                 return make_response(200, [] if pruned or job["settle_seq"] <= after else [job_wire(job)])
             if method == "GET" and url.endswith("/generations"):
                 return make_response(
                     200,
                     [
-                        generation_wire(row, self.management.adapter_device_id)
+                        generation_wire(row, device_id)
                         for row in [
                             *earlier_generations,
                             {
@@ -241,7 +244,7 @@ class BGPSettlementHelpers:
                     200,
                     deployment_wire(
                         {
-                            "device_id": self.management.adapter_device_id,
+                            "device_id": device_id,
                             "head": head_row if head else None,
                             "blocked": generation["status"] == "failed",
                             "write_work_pending": False,
