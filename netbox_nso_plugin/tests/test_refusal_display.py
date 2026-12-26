@@ -163,9 +163,14 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
 
         _iface, _row, generation = self.interface_execution()
         cause = generation["row_outcomes"][0]["refusals"][0]
+        canary = "placeholder forged secret canary"
+        retired = {**cause, "message_id": "interface.retired-cause", "message": canary}
         causes = {
-            "Ethernet2": {**cause, "message_id": "interface.retired-cause"},
-            "Ethernet3": {**cause, **EARLIER},
+            "Ethernet2": [retired],
+            "Ethernet3": [{**cause, **EARLIER}],
+            "Ethernet4": [{**cause, **EARLIER}, retired],
+            "Ethernet5": [{**cause, "message_id": canary}, {"message": canary}, canary],
+            "Ethernet6": canary,
         }
         with without_commit_drain():
             for name in causes:
@@ -183,7 +188,7 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
                                 "description": {
                                     "nso_value": "placeholder",
                                     "status": "apply_failed",
-                                    "last_apply_error": {"refusals": [recorded]},
+                                    "last_apply_error": {"refusals": recorded},
                                 }
                             },
                         }
@@ -193,13 +198,43 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
             return original(method, url, **kwargs)
 
         self.adapter._handle = handle
-        with without_commit_drain():
+        with without_commit_drain(), self.assertLogs("netbox_nso_plugin.refusal_display", "WARNING") as logged:
             _upsert_interface_states(self.device, adapter_client.get_interfaces(1558))
-        rows = {
-            row["iface"]["name"]: row["description"] for row in self.category("interface", format="json").json()["rows"]
-        }
-        self.assertEqual(rows["Ethernet2"]["refusal_text"], INVALID)
-        self.assertEqual(rows["Ethernet3"]["refusal_text"], f"{cause['reason']}: {cause['message']}")
+        unreadable = "Unreadable refusal evidence: interface %r, attribute 'description', message ids %s"
+        self.assertEqual(
+            [record.getMessage() for record in logged.records],
+            [
+                unreadable % ("Ethernet2", ["interface.retired-cause"]),
+                unreadable % ("Ethernet4", ["interface.retired-cause"]),
+                unreadable % ("Ethernet5", [None, None, None]),
+                unreadable % ("Ethernet6", [None]),
+            ],
+        )
+        stored = {row.interface.name: row.last_apply_error for row in NSOInterfaceState.objects.all()}
+        self.assertEqual(stored["Ethernet2"], {"refusals": [], "unreadable": 1})
+        self.assertEqual(stored["Ethernet3"], {"refusals": [cause]})
+        self.assertEqual(stored["Ethernet4"], {"refusals": [cause], "unreadable": 1})
+        self.assertEqual(stored["Ethernet5"], {"refusals": [], "unreadable": 3})
+        page = self.category("interface", format="json")
+        self.assertNotContains(page, canary)
+        rows = {row["iface"]["name"]: row["description"] for row in page.json()["rows"]}
+        present = f"{cause['reason']}: {cause['message']}"
+        self.assertEqual(
+            {name: rows[name]["refusal_text"] for name in causes},
+            {
+                "Ethernet2": INVALID,
+                "Ethernet3": present,
+                "Ethernet4": f"{present} | {INVALID}",
+                "Ethernet5": INVALID,
+                "Ethernet6": INVALID,
+            },
+        )
+        self.assertEqual({rows[name]["state"] for name in causes if name != "Ethernet3"}, {"apply_failed"})
+        mixed = NSOInterfaceState.objects.get(interface__name="Ethernet4")
+        detail = reverse("plugins-api:netbox_nso_plugin-api:nsointerfacestate-detail", args=(mixed.pk,))
+        for response in (self.client.get(mixed.interface.get_absolute_url()), self.rest_client().get(detail)):
+            self.assertContains(response, f"{present} | {INVALID}")
+            self.assertNotContains(response, canary)
 
     def test_interface_badge_shows_catalog_reason(self):
         iface, row, generation = self.interface_execution()
@@ -704,7 +739,7 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
             rows,
             {
                 "Ethernet1": {"refusals": [{**recorded("Ethernet1", entry.id), "message": entry.text}]},
-                "Ethernet2": {"refusals": []},
+                "Ethernet2": {"refusals": [], "unreadable": 1},
             },
         )
         changes = [change.postchange_data for change in ObjectChange.objects.all()]
@@ -715,6 +750,26 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
         }
         self.assertEqual(shown["Ethernet1"]["refusal_text"], f"{entry.reason}: {entry.text}")
         self.assertEqual(shown["Ethernet2"]["refusal_text"], "invalid refusal evidence")
+
+    def test_a_defect_of_the_plugin_is_not_reported_as_a_malformed_response(self):
+        from unittest import mock
+
+        from netbox_nso_plugin import adapter_client, refusal_display
+
+        original = self.adapter._handle
+
+        def handle(method, url, **kwargs):
+            if method == "GET" and url.endswith("/interfaces"):
+                error = {"refusals": [{}]}
+                return make_response(
+                    200, [{"name": "Ethernet1", "attrs": {"description": {"last_apply_error": error}}}]
+                )
+            return original(method, url, **kwargs)
+
+        self.adapter._handle = handle
+        with mock.patch.object(refusal_display, "safe_projection", side_effect=RuntimeError("placeholder defect")):
+            with self.assertRaisesMessage(RuntimeError, "placeholder defect"):
+                adapter_client.get_interfaces(1558)
 
     def test_a_failed_adapter_read_is_not_reported_as_an_unreachable_adapter(self):
         from netbox_nso_plugin import adapter_client

@@ -3,8 +3,11 @@
 """Project catalog evidence without device diagnostics or natural row keys."""
 
 import copy
+import logging
 
-from . import refusal_contract
+from . import refusal_contract, refusal_protocol
+
+logger = logging.getLogger(__name__)
 
 INVALID = "invalid refusal evidence"
 UNAVAILABLE = "Execution unavailable; showing previous state."
@@ -48,10 +51,18 @@ def attributed_projection(causes):
         return safe_projection(None)
 
 
+def _stored_refusals(error):
+    """Project the refusals of a stored error, and say when the interface read left an unreadable one out."""
+    projected = safe_projection(error["refusals"])
+    if projected["valid"] and error.get("unreadable"):
+        projected.update(valid=False, text=f"{projected['text']} | {INVALID}")
+    return projected
+
+
 def stored_error_projection(error):
     """Replace structured diagnostics with validated catalog evidence."""
     if isinstance(error, dict) and "refusals" in error:
-        projected = safe_projection(error["refusals"])
+        projected = _stored_refusals(error)
         return {"refusals": projected["causes"], "message": projected["text"]}
     return error
 
@@ -367,7 +378,7 @@ def row_projection(row, interface=None):
     historical_refusal = None
     projection = {"refusal": None, "refusal_text": "", "advisory": "", "error": None, "error_history": False}
     if isinstance(error, dict) and "refusals" in error:
-        projection["refusal"] = safe_projection(error["refusals"])
+        projection["refusal"] = _stored_refusals(error)
     current = _current_snapshot(row)
     projection["execution_disposition"] = current[0].settlement_disposition if current else None
     # An acknowledged unknown outcome outranks a later unavailable settlement of the same acceptance.
@@ -624,6 +635,28 @@ def settlement_stall_projection(management):
     return None
 
 
+def _logged_id(record):
+    """Return the message id of an unreadable record only if it has the form of one: other text is foreign."""
+    try:
+        return refusal_protocol._identifier(record["message_id"], "message")
+    except (refusal_protocol.RefusalProtocolError, TypeError, KeyError):
+        return None
+
+
+def _catalog_error(records, interface, attribute):
+    """Keep the catalog form of each readable record, and count and log the others."""
+    records = records if isinstance(records, list) and records else [None]
+    projected = [(record, safe_projection([record])) for record in records]
+    error = {"refusals": [cause for _record, result in projected for cause in result["causes"]]}
+    unreadable = [_logged_id(record) for record, result in projected if not result["valid"]]
+    if unreadable:
+        error["unreadable"] = len(unreadable)
+        logger.warning(
+            "Unreadable refusal evidence: interface %r, attribute %r, message ids %s", interface, attribute, unreadable
+        )
+    return error
+
+
 def catalog_interface_errors(interfaces):
     """Check the shape at the interface HTTP boundary and keep only the catalog records of each refusal."""
     if not isinstance(interfaces, list):
@@ -634,9 +667,9 @@ def catalog_interface_errors(interfaces):
         attrs = interface.get("attrs") or {}
         if not isinstance(attrs, dict):
             raise refusal_contract.ContractError("invalid interface evidence")
-        for attr in attrs.values():
+        for name, attr in attrs.items():
             if not isinstance(attr, dict):
                 raise refusal_contract.ContractError("invalid interface evidence")
             error = attr.get("last_apply_error")
             if isinstance(error, dict) and "refusals" in error:
-                attr["last_apply_error"] = {"refusals": safe_projection(error["refusals"])["causes"]}
+                attr["last_apply_error"] = _catalog_error(error["refusals"], interface.get("name"), name)
