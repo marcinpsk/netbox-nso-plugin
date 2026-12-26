@@ -408,7 +408,7 @@ def run_link(management_pk: int, *, deadline: float, budget: RetirementBudget | 
     if freed is not None:
         _free_identity(freed, exclude_pk=management_pk)
     if run.result is LinkResult.LINKED and run.recorded and in_web_request():
-        _kick_outbox(claimed.device_id)
+        _kick_outbox(claimed.device_id, deadline=deadline)
     return run
 
 
@@ -678,13 +678,16 @@ def _free_identity(identity: tuple, *, exclude_pk: int | None = None) -> None:
             _write(row, expected=unchanged, link_retry_at=None)
 
 
-def _kick_outbox(device_id: int) -> None:
-    """Drain the device's parked intent now that its link is served (web requests only)."""
+def _kick_outbox(device_id: int, *, deadline: float) -> None:
+    """Drain the device's parked intent before the link's monotonic *deadline* (web requests only)."""
     from . import drain
 
     try:
         for scope in drain.pending_scopes(device_id):
-            drain.drain_key(device_id, scope)
+            if time.monotonic() >= deadline:
+                logger.info("Intent outbox drain after the link left NetBox device %s to the outbox tick", device_id)
+                return
+            drain.drain_key(device_id, scope, deadline_at=deadline)
     except Exception:  # noqa: BLE001 (the link committed; the periodic drain retries every parked key)
         logger.exception("Intent outbox drain after the link failed for NetBox device %s", device_id)
 

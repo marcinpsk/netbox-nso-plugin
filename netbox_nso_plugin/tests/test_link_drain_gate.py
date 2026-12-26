@@ -23,7 +23,7 @@ from netbox_nso_plugin.models import NSODeviceManagement, NSOIntentOutboxEntry
 
 from ._link_adapter import LinkAdapter
 from ._link_case import deadline, make_device, make_instance, manage
-from ._outbox_case import ReceiptAdapter, entries, own_vlan, state_of, without_commit_drain
+from ._outbox_case import ReceiptAdapter, entries, own_route, own_vlan, state_of, without_commit_drain
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
 
@@ -156,6 +156,35 @@ class TestDeliveryWaitsForTheLink(_GateCase):
         with patch.object(link_runner, "in_web_request", return_value=True):
             run_link(self.row.pk, deadline=deadline())
         self.assertEqual(len(_vlan_puts(self.adapter)), 1)
+
+    def test_the_kick_ends_at_the_link_deadline(self):
+        """A slow intent send after a web link ends at the link deadline, and no other parked key starts after it."""
+        import threading
+        import time
+        from types import SimpleNamespace
+
+        self.link()
+        self.owe(manage_enabled=True)
+        own_vlan(self.row, 14, "kick-slow")
+        own_route(self.row, "198.18.40.0/24", "198.18.40.1")
+        self.assertEqual(_intent_sends(self.adapter), [])
+        release = threading.Event()
+        self.addCleanup(release.set)
+        held = []
+
+        def hold_the_first_send(method, url, **kwargs):
+            if method in ("PUT", "POST") and url.endswith("intent") and not held:
+                held.append(url)
+                release.wait(30)
+            return self.receipts.handle(method, url, **kwargs)
+
+        self.adapter.fallback = SimpleNamespace(handle=hold_the_first_send)
+        started = time.monotonic()
+        with patch.object(link_runner, "in_web_request", return_value=True):
+            run = run_link(self.row.pk, deadline=started + 5)
+        self.assertEqual(run.result, LinkResult.LINKED)
+        self.assertLess(time.monotonic() - started, 20, "the kick outlasted the link deadline")
+        self.assertEqual(len(_intent_sends(self.adapter)), 1, "a parked key started after the link deadline")
 
 
 class TestProducersKeepWorkBeforeTheMapping(_GateCase):
