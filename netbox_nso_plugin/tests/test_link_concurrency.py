@@ -18,7 +18,7 @@ from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOLinkRe
 
 from ._link_adapter import LinkAdapter
 from ._link_case import Worker, deadline, make_device, make_instance, manage
-from ._outbox_case import wait_until_postgres_blocks
+from ._outbox_case import HeldRowLock, end_waiting_holder, wait_until_postgres_blocks
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
 
@@ -51,9 +51,7 @@ class Holder:
     def __enter__(self):
         self.thread.start()
         if not self.ready.wait(15):
-            # A transaction that finishes its work after this point would outlive the test.
-            self.release.set()
-            self.thread.join(15)
+            end_waiting_holder(self.thread, self.release, self.pid)
             raise AssertionError("the holder never finished its work")
         if self.error is not None:
             raise self.error
@@ -119,6 +117,26 @@ class _ConcurrencyCase(_CascadeFlushMixin, IntentPushResetMixin, TransactionTest
         super().setUp()
         self.adapter = LinkAdapter().install(self)
         self.instance = make_instance()
+
+
+class TestHolderSetupTimeout(_ConcurrencyCase):
+    """A holder whose setup times out in a lock wait ends before the teardown."""
+
+    def test_a_row_lock_holder(self):
+        row = manage(make_device("hold", 1), instance=self.instance, name="hold-1")
+        with HeldRowLock(row):
+            blocked = HeldRowLock(NSODeviceManagement.objects.get(pk=row.pk))
+            with self.assertRaises(AssertionError):
+                blocked.__enter__()
+            self.assertFalse(blocked.thread.is_alive(), "the waiting holder outlived its setup")
+
+    def test_a_transaction_holder(self):
+        row = manage(make_device("hold", 2), instance=self.instance, name="hold-2")
+        with HeldRowLock(row):
+            blocked = Holder(lambda: list(NSODeviceManagement.objects.select_for_update().filter(pk=row.pk)))
+            with self.assertRaises(AssertionError):
+                blocked.__enter__()
+            self.assertFalse(blocked.thread.is_alive(), "the waiting holder outlived its setup")
 
 
 class TestClaimWaitsForAnEdit(_ConcurrencyCase):

@@ -758,6 +758,17 @@ class ReceiptAdapter:
         self._owned.setdefault(adapter_device_id, set()).update(members)
 
 
+def end_waiting_holder(thread, release, pid) -> None:
+    """End a holder thread whose setup timed out: cancel its lock wait, release it and join it before the teardown."""
+    if pid is not None:
+        with connection.cursor() as cursor:
+            # A release event cannot interrupt a lock wait in PostgreSQL.
+            cursor.execute("SELECT pg_cancel_backend(%s)", [pid])
+    release.set()
+    thread.join(10)
+    assert not thread.is_alive(), "the holder thread never ended"
+
+
 class HeldRowLock:
     """Hold FOR UPDATE on one row from a second connection, as an operator edit does."""
 
@@ -783,8 +794,7 @@ class HeldRowLock:
     def __enter__(self):
         self.thread.start()
         if not self.held.wait(10):
-            # A lock taken after this point would outlive the test.
-            self.__exit__(None, None, None)
+            end_waiting_holder(self.thread, self.release, self.pid)
             raise AssertionError("the holder never took the row lock")
         return self
 
