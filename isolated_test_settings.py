@@ -17,7 +17,7 @@ import os
 import re
 from copy import deepcopy
 
-from netbox.settings import *  # noqa: F403
+from redis_isolated_settings import *  # noqa: F403
 
 DATABASES = deepcopy(DATABASES)  # noqa: F405
 
