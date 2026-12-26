@@ -682,10 +682,17 @@ def _kick_outbox(device_id: int, *, deadline: float) -> None:
     """Drain the device's parked intent before the link's monotonic *deadline* (web requests only)."""
     from . import drain
 
+    def expired() -> bool:
+        if time.monotonic() < deadline:
+            return False
+        logger.info("Intent outbox drain after the link left NetBox device %s to the outbox tick", device_id)
+        return True
+
     try:
+        if expired():
+            return
         for scope in drain.pending_scopes(device_id):
-            if time.monotonic() >= deadline:
-                logger.info("Intent outbox drain after the link left NetBox device %s to the outbox tick", device_id)
+            if expired():
                 return
             drain.drain_key(device_id, scope, deadline_at=deadline)
     except Exception:  # noqa: BLE001 (the link committed; the periodic drain retries every parked key)

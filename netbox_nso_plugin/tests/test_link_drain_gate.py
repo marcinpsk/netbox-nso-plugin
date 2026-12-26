@@ -163,18 +163,26 @@ class TestDeliveryWaitsForTheLink(_GateCase):
         import time
         from types import SimpleNamespace
 
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
         self.link()
         self.owe(manage_enabled=True)
         own_vlan(self.row, 14, "kick-slow")
         own_route(self.row, "198.18.40.0/24", "198.18.40.1")
         self.assertEqual(_intent_sends(self.adapter), [])
+        with CaptureQueriesContext(connection) as queries:
+            link_runner._kick_outbox(self.device.pk, deadline=time.monotonic() - 1)
+        self.assertEqual(queries.captured_queries, [], "the kick read the outbox after its deadline")
         release = threading.Event()
-        self.addCleanup(release.set)
         held = []
+        # The send deadline ends the wait, not the held sender: release it, then join it before the teardown.
+        self.addCleanup(lambda: [sender.join(30) for sender in held])
+        self.addCleanup(release.set)
 
         def hold_the_first_send(method, url, **kwargs):
             if method in ("PUT", "POST") and url.endswith("intent") and not held:
-                held.append(url)
+                held.append(threading.current_thread())
                 release.wait(30)
             return self.receipts.handle(method, url, **kwargs)
 
