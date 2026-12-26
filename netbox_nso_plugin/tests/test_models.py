@@ -5,8 +5,6 @@
 import unittest
 from unittest.mock import patch
 
-import requests
-
 from ._adapter_http import make_response, make_session
 
 _RESOLVED_CONFIG = {
@@ -22,121 +20,140 @@ def _mock_response(status_code=200, json_data=None):
     return make_response(status_code, json_data)
 
 
-class TestAdapterClientOnboard(unittest.TestCase):
-    """Tests for adapter_client.onboard_device."""
+_LINKED = {
+    "device_id": 5,
+    "source_epoch": 2,
+    "link_seq": 1312,
+    "control_link_seq": 1312,
+    "created": False,
+    "rebound": False,
+    "identity_changed": True,
+    "sync_job_id": 99,
+}
+
+
+class TestAdapterClientLink(unittest.TestCase):
+    """The #1930 link surface: PUT and DELETE .../link and the link fence read."""
+
+    def _session(self, status, payload):
+        session = make_session()
+        session.request.return_value = _mock_response(status, payload)
+        return session
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_onboard_device_success(self, mock_session_cls, _cfg):
-        """onboard_device returns the adapter response on 201."""
-        from netbox_nso_plugin.adapter_client import onboard_device
+    def test_link_device_sends_the_sequence_header_and_waits_40_seconds(self, mock_session_cls, _cfg):
+        from netbox_nso_plugin.adapter_client import link_device
 
-        session = make_session()
-        session.request.return_value = _mock_response(201, {"id": 7})
-        mock_session_cls.return_value = session
-
-        result = onboard_device("nso-prod", "core-rtr-01", 42)
-        self.assertEqual(result["id"], 7)
-        session.request.assert_called_once()
-        _, kwargs = session.request.call_args
-        self.assertEqual(kwargs["json"]["nso_device_name"], "core-rtr-01")
+        mock_session_cls.return_value = session = self._session(200, _LINKED)
+        body = {"management_key": 17}
+        self.assertEqual(link_device(42, body, link_seq=1312), _LINKED)
+        method, url = session.request.call_args.args
+        kwargs = session.request.call_args.kwargs
+        self.assertEqual((method, url), ("PUT", "http://adapter/api/v1/netbox-devices/42/link"))
+        self.assertEqual(kwargs["headers"]["X-Link-Seq"], "1312")
+        self.assertEqual(kwargs["timeout"], (5, 40))
+        self.assertEqual(kwargs["json"], body)
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_onboard_device_conflict_raises(self, mock_session_cls, _cfg):
-        """onboard_device raises AdapterError on 409."""
-        from netbox_nso_plugin.adapter_client import AdapterError, onboard_device
+    def test_a_malformed_link_answer_is_refused(self, mock_session_cls, _cfg):
+        from netbox_nso_plugin.adapter_client import AdapterError, link_device, reset_session
 
-        session = make_session()
-        session.request.return_value = _mock_response(
-            409, {"error": {"code": "conflict", "message": "already onboarded", "detail": {}}}
+        for broken in ({**_LINKED, "device_id": None}, {**_LINKED, "created": 1}, {**_LINKED, "control_link_seq": -1}):
+            with self.subTest(broken=broken):
+                # The client caches its session: a new one per case, so that each case sends its own answer.
+                reset_session()
+                mock_session_cls.return_value = self._session(200, broken)
+                with self.assertRaises(AdapterError) as refused:
+                    link_device(42, {}, link_seq=_LINKED["link_seq"])
+                self.assertEqual(refused.exception.code, "invalid_response")
+
+    @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
+    @patch("netbox_nso_plugin.adapter_client.requests.Session")
+    def test_a_link_refusal_carries_its_reason(self, mock_session_cls, _cfg):
+        from netbox_nso_plugin.adapter_client import AdapterError, link_device
+
+        mock_session_cls.return_value = self._session(
+            409,
+            {"error": {"code": "conflict", "message": "x", "detail": {"reason": "link_stale", "admitted_link_seq": 9}}},
         )
-        mock_session_cls.return_value = session
-
-        with self.assertRaises(AdapterError) as ctx:
-            onboard_device("nso-prod", "core-rtr-01", 42)
-        self.assertEqual(ctx.exception.code, "conflict")
+        with self.assertRaises(AdapterError) as refused:
+            link_device(42, {}, link_seq=1)
+        self.assertEqual((refused.exception.status_code, refused.exception.detail["reason"]), (409, "link_stale"))
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_unreachable_raises(self, mock_session_cls, _cfg):
-        """Network errors are wrapped in AdapterError with nso_unreachable code."""
-        from netbox_nso_plugin.adapter_client import AdapterError, onboard_device
+    def test_unlink_device_sends_a_delete_with_its_operation(self, mock_session_cls, _cfg):
+        from netbox_nso_plugin.adapter_client import unlink_device
 
-        session = make_session()
-        session.request.side_effect = requests.ConnectionError("refused")
-        mock_session_cls.return_value = session
-
-        with self.assertRaises(AdapterError) as ctx:
-            onboard_device("nso-prod", "core-rtr-01", 42)
-        self.assertEqual(ctx.exception.code, "nso_unreachable")
-
-
-class TestAdapterClientScope(unittest.TestCase):
-    """Tests for adapter_client.set_scope."""
+        answer = {"outcome": "retired", "device_id": 5, "link_seq": 1313}
+        mock_session_cls.return_value = session = self._session(200, answer)
+        body = {"retirement_id": 31, "management_key": 17, "expected_keys": [None]}
+        self.assertEqual(unlink_device(42, body, link_seq=1313), answer)
+        method, url = session.request.call_args.args
+        self.assertEqual((method, url), ("DELETE", "http://adapter/api/v1/netbox-devices/42/link"))
+        self.assertEqual(session.request.call_args.kwargs["headers"]["X-Link-Seq"], "1313")
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_set_scope_sends_attributes(self, mock_session_cls, _cfg):
-        """set_scope sends the attributes list in the request body."""
-        from netbox_nso_plugin.adapter_client import set_scope
+    def test_a_malformed_retirement_answer_is_refused(self, mock_session_cls, _cfg):
+        from netbox_nso_plugin.adapter_client import AdapterError, reset_session, unlink_device
 
-        session = make_session()
-        session.request.return_value = _mock_response(200, {"device_id": 7, "attributes": ["description"]})
-        mock_session_cls.return_value = session
-
-        set_scope(7, ["description"])
-        _, kwargs = session.request.call_args
-        self.assertEqual(kwargs["json"]["attributes"], ["description"])
-        # sync_before_apply defaults to True (sync-from before each apply).
-        self.assertTrue(kwargs["json"]["sync_before_apply"])
-
-    @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
-    @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_set_scope_sends_sync_before_apply_toggle(self, mock_session_cls, _cfg):
-        """set_scope forwards the per-device sync_before_apply toggle to the adapter."""
-        from netbox_nso_plugin.adapter_client import set_scope
-
-        session = make_session()
-        session.request.return_value = _mock_response(200, {"device_id": 7})
-        mock_session_cls.return_value = session
-
-        set_scope(7, ["description"], auto_apply=True, sync_before_apply=False)
-        _, kwargs = session.request.call_args
-        self.assertFalse(kwargs["json"]["sync_before_apply"])
-        self.assertTrue(kwargs["json"]["auto_apply"])
-
-
-class TestAdapterClientSyncNotify(unittest.TestCase):
-    """Tests for adapter_client.sync_notify."""
+        for outcome in ("gone", [], {}):
+            with self.subTest(outcome=outcome):
+                reset_session()
+                mock_session_cls.return_value = self._session(
+                    200, {"outcome": outcome, "device_id": None, "link_seq": 1}
+                )
+                with self.assertRaises(AdapterError) as refused:
+                    unlink_device(42, {}, link_seq=1)
+                self.assertEqual(refused.exception.code, "invalid_response")
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_sync_notify_returns_job(self, mock_session_cls, _cfg):
-        """sync_notify returns job dict on 202."""
-        from netbox_nso_plugin.adapter_client import sync_notify
+    def test_an_answer_for_another_sequence_is_refused(self, mock_session_cls, _cfg):
+        """F14: a link or retirement answer must carry the sequence of the request it answers."""
+        from netbox_nso_plugin.adapter_client import AdapterError, link_device, reset_session, unlink_device
 
-        session = make_session()
-        session.request.return_value = _mock_response(202, {"job_id": 9})
-        mock_session_cls.return_value = session
-
-        result = sync_notify(1)
-        self.assertEqual(result["job_id"], 9)
+        mock_session_cls.return_value = self._session(200, {**_LINKED, "link_seq": 1311})
+        with self.assertRaises(AdapterError) as refused:
+            link_device(42, {}, link_seq=1312)
+        self.assertEqual(refused.exception.code, "invalid_response")
+        reset_session()
+        for answered in (1312, True):
+            with self.subTest(answered=answered):
+                mock_session_cls.return_value = self._session(
+                    200, {"outcome": "retired", "device_id": 5, "link_seq": answered}
+                )
+                reset_session()
+                with self.assertRaises(AdapterError) as refused:
+                    unlink_device(42, {}, link_seq=1313 if answered == 1312 else 1)
+                self.assertEqual(refused.exception.code, "invalid_response")
 
     @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
     @patch("netbox_nso_plugin.adapter_client.requests.Session")
-    def test_sync_notify_conflict_returns_detail(self, mock_session_cls, _cfg):
-        """sync_notify swallows 409 conflict and returns the existing job detail."""
-        from netbox_nso_plugin.adapter_client import sync_notify
+    def test_get_link_fence(self, mock_session_cls, _cfg):
+        from netbox_nso_plugin.adapter_client import AdapterError, get_link_fence, reset_session
 
-        session = make_session()
-        session.request.return_value = _mock_response(
-            409, {"error": {"code": "conflict", "message": "job running", "detail": {"job_id": 5}}}
-        )
-        mock_session_cls.return_value = session
+        mock_session_cls.return_value = self._session(200, {"max_link_seq": 1313})
+        self.assertEqual(get_link_fence(), 1313)
+        reset_session()
+        mock_session_cls.return_value = self._session(200, {"max_link_seq": "1313"})
+        with self.assertRaises(AdapterError):
+            get_link_fence()
 
-        result = sync_notify(1)
-        self.assertEqual(result["job_id"], 5)
+    @patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_RESOLVED_CONFIG)
+    @patch("netbox_nso_plugin.adapter_client.requests.Session")
+    def test_an_intent_request_carries_the_link_control_sequence(self, mock_session_cls, _cfg):
+        from netbox_nso_plugin import adapter_client
+
+        mock_session_cls.return_value = session = self._session(200, {"count": 0})
+        with adapter_client.link_control_seq(1312):
+            adapter_client.put_vlan_intent(7, [])
+        self.assertEqual(session.request.call_args.kwargs["headers"]["X-Link-Control-Seq"], "1312")
+        with self.assertRaises(ValueError):
+            adapter_client.link_control_seq(-1).__enter__()
 
 
 class TestAdapterClientListNSODevices(unittest.TestCase):

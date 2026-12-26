@@ -16,9 +16,6 @@ from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 class TestSymmetricOwnershipExecutor(TestCase):
     def setUp(self):
         super().setUp()
-        set_scope = patch("netbox_nso_plugin.adapter_client.set_scope", return_value={})
-        set_scope.start()
-        self.addCleanup(set_scope.stop)
         self.device, self.management = make_managed("ownership-executor", 16271)
 
     def _make_native_bgp_peers(self, *addresses):

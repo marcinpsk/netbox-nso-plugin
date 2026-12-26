@@ -10,6 +10,7 @@ from django.test import TestCase, TransactionTestCase
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
 from ._candidate_render_case import ACCEPTED_AT
+from ._link_case import mark_link_served
 from ._outbox_case import trust_scope
 from ._ownership_case import acquire_overlay, update_or_acquire_overlay
 from ._static_route_case import _assign_without_push
@@ -44,14 +45,17 @@ class TestPushStaticRouteIntentForDevice(IntentPushResetMixin, TestCase):
             name="sr-sig-inst",
             defaults={"adapter_instance_id": "sr-sig-inst"},
         )
-        return NSODeviceManagement.objects.get_or_create(
+        mgmt, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={
                 "nso_instance": inst,
                 "nso_device_name": "nso-sr-sig",
                 "adapter_device_id": adapter_device_id,
             },
-        )[0]
+        )
+        if created and mgmt.adapter_device_id is not None:
+            mark_link_served(mgmt, adapter_device_id=mgmt.adapter_device_id, source_epoch=None)
+        return mgmt
 
     def _make_state(self, mgmt, prefix="10.0.0.0/8", next_hop="192.168.1.1", vrf=None, status="accepted"):
         from netbox_routing.models import StaticRoute
@@ -244,14 +248,17 @@ class TestOnStaticRouteStateSave(IntentPushDeliveryMixin, TestCase):
             name="sr-save-inst",
             defaults={"adapter_instance_id": "sr-save-inst"},
         )
-        return NSODeviceManagement.objects.get_or_create(
+        mgmt, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={
                 "nso_instance": inst,
                 "nso_device_name": "nso-sr-save",
                 "adapter_device_id": 99,
             },
-        )[0]
+        )
+        if created and mgmt.adapter_device_id is not None:
+            mark_link_served(mgmt, adapter_device_id=mgmt.adapter_device_id, source_epoch=None)
+        return mgmt
 
     def _make_route(self, prefix="10.20.0.0/16", next_hop="10.0.0.1"):
         from netbox_routing.models import StaticRoute
@@ -284,8 +291,8 @@ class TestOnStaticRouteStateSave(IntentPushDeliveryMixin, TestCase):
                 _invoke_static_route_state_save(state)
             mock_push.assert_not_called()
 
-    def test_no_push_when_no_adapter_device_id(self):
-        """No push when management.adapter_device_id is None."""
+    def test_an_unlinked_row_queues_the_work_and_sends_nothing(self):
+        """#1930: an unlinked row records the work; the drain parks it until the link is ready."""
         from netbox_routing.models import StaticRoute
 
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOIntentOutboxEntry, NSOStaticRouteState
@@ -319,7 +326,7 @@ class TestOnStaticRouteStateSave(IntentPushDeliveryMixin, TestCase):
                 ) as writer:
                     writer.save(state, force_insert=True)
             self.assertTrue(NSOStaticRouteState.objects.filter(pk=state.pk, management=mgmt, static_route=sr).exists())
-            self.assertFalse(NSOIntentOutboxEntry.objects.filter(device=extra_dev, scope="static_route").exists())
+            self.assertTrue(NSOIntentOutboxEntry.objects.filter(device=extra_dev, scope="static_route").exists())
             mock_push.assert_not_called()
 
 
@@ -338,10 +345,13 @@ class TestForeignStaticRouteEvents(IntentPushDeliveryMixin, TestCase):
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
         inst, _ = NSOInstance.objects.get_or_create(name="gf-inst", defaults={"adapter_instance_id": "gf-inst"})
-        return NSODeviceManagement.objects.get_or_create(
+        mgmt, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={"nso_instance": inst, "nso_device_name": "nso-gf", "adapter_device_id": 77},
-        )[0]
+        )
+        if created and mgmt.adapter_device_id is not None:
+            mark_link_served(mgmt, adapter_device_id=mgmt.adapter_device_id, source_epoch=None)
+        return mgmt
 
     def test_assign_device_does_not_own_or_push(self):
         from netbox_routing.models import StaticRoute
@@ -478,10 +488,13 @@ class _StaticRouteWireCase:
         from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance
 
         inst, _ = NSOInstance.objects.get_or_create(name="sr-gen-inst", defaults={"adapter_instance_id": "sr-gen-inst"})
-        return NSODeviceManagement.objects.get_or_create(
+        mgmt, created = NSODeviceManagement.objects.get_or_create(
             device=self.device,
             defaults={"nso_instance": inst, "nso_device_name": "nso-sr-gen", "adapter_device_id": 4242},
-        )[0]
+        )
+        if created and mgmt.adapter_device_id is not None:
+            mark_link_served(mgmt, adapter_device_id=mgmt.adapter_device_id, source_epoch=None)
+        return mgmt
 
     def _state(self, mgmt, prefix, next_hop, *, generation=0, next_hop_is_none=False):
         from netbox_routing.models import StaticRoute

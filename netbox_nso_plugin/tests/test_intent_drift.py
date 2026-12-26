@@ -23,6 +23,7 @@ from netbox_nso_plugin.models import (
 from netbox_nso_plugin.ownership_grants import OwnershipGrant
 
 from ._adapter_http import make_session
+from ._link_case import mark_link_served
 from ._outbox_case import content_bulk_update, without_commit_drain
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
@@ -209,11 +210,7 @@ class TestResyncStoreOnly(_CascadeFlushMixin, IntentPushResetMixin, TransactionT
 
     def setUp(self):
         super().setUp()
-        with (
-            patch("netbox_nso_plugin.signals._sync_committed_scope_to_adapter"),
-            without_commit_drain(),
-            transaction.atomic(),
-        ):
+        with without_commit_drain(), transaction.atomic():
             mfg = Manufacturer.objects.create(name="SoMfg", slug="somfg")
             dt = DeviceType.objects.create(manufacturer=mfg, model="SoDev", slug="sodev")
             role = DeviceRole.objects.create(name="SoRole", slug="sorole")
@@ -221,8 +218,9 @@ class TestResyncStoreOnly(_CascadeFlushMixin, IntentPushResetMixin, TransactionT
             self.device = Device.objects.create(name="so-rtr", device_type=dt, role=role, site=site)
             inst = NSOInstance.objects.create(name="SoNSO", adapter_instance_id="nso-so")
             self.mgmt = NSODeviceManagement.objects.create(
-                device=self.device, nso_instance=inst, nso_device_name="so-rtr", adapter_device_id=91
+                device=self.device, nso_instance=inst, nso_device_name="so-rtr"
             )
+            mark_link_served(self.mgmt, adapter_device_id=91)
             acquire_overlay(NSOLoggingHostState, management=self.mgmt, address="10.0.0.5", status="accepted")
 
     def _recorded_requests(self, run):

@@ -23,16 +23,14 @@ from dcim.models import Device, DeviceRole, DeviceType, Manufacturer, Site
 from django.db import connections, transaction
 from django.test import SimpleTestCase, TransactionTestCase
 
+from ._link_case import mark_link_served
 from ._outbox_case import (
     ReceiptAdapter,
-    content_bulk_update,
-    mirror_update,
     wait_until_postgres_blocks,
     without_commit_drain,
 )
 from ._ownership_case import acquire_overlay
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
-from .test_sync_cache import _SyncCacheTestBase
 
 PREFIX = "10.90.0.0/16"
 NEXT_HOP = "10.90.0.1"
@@ -65,10 +63,10 @@ class _ClobberBarrierCase(IntentPushResetMixin, _CascadeFlushMixin, TransactionT
             nso_device_name="nso-clob",
             adapter_device_id=77,
         )
-        with patch("netbox_nso_plugin.signals._sync_committed_scope_to_adapter"):
-            with intent_transaction(footprint_for_instance(management)):
-                management.save(force_insert=True)
-        self.mgmt = management
+        with intent_transaction(footprint_for_instance(management)):
+            management.save(force_insert=True)
+        # The backfill sends intent, which waits for a served link (#1930).
+        self.mgmt = mark_link_served(management, adapter_device_id=77)
         with transaction.atomic():
             self.route = StaticRoute.objects.create(prefix=PREFIX, next_hop=NEXT_HOP, metric=1)
         _assign_without_push(self.route, self.device)
@@ -256,94 +254,3 @@ class TestTheMirrorAllowList(SimpleTestCase):
             set(_STATIC_ROUTE_ARMED_FIELDS)
             | {"status", "expected_generation", "expected_fingerprint", "accepted_at", "last_apply_at"}
         )
-
-
-class TestLinkReconcileCannotRestoreSourceState(_SyncCacheTestBase):
-    """A link sweep that read before a rekey cannot restore the stale source."""
-
-    def test_a_stale_snapshot_cannot_overwrite_a_rekey(self):
-        from netbox_nso_plugin.intent_state import footprint_for_instance
-        from netbox_nso_plugin.models import NSODeviceManagement, NSOIntentRevision
-        from netbox_nso_plugin.sync_cache import reconcile_device_links
-
-        mgmt = self._mgmt("cache-stale-source", 196)
-        snapshot = ([mgmt], {}, {})
-        content_bulk_update(
-            NSODeviceManagement.objects.get(pk=mgmt.pk),
-            nso_device_name="cache-rekeyed",
-            source_rekey_pending=True,
-        )
-        revision_keys = footprint_for_instance(mgmt).revision_keys
-        revisions_before = {
-            key: NSOIntentRevision.objects.get(device_id=key[0], scope=key[1]).revision for key in revision_keys
-        }
-
-        with (
-            patch("netbox_nso_plugin.adapter_client.onboard_device") as onboard,
-            patch("netbox_nso_plugin.adapter_client.set_scope") as set_scope,
-            patch("netbox_nso_plugin.adapter_client.sync_notify") as notify,
-            self.captureOnCommitCallbacks(execute=True),
-        ):
-            with self.assertNoLogs("netbox_nso_plugin.sync_cache", level="ERROR"):
-                broken, attempted = reconcile_device_links(NSODeviceManagement.objects.all(), snapshot=snapshot)
-
-        self.assertEqual((broken, attempted), (1, 0))
-        onboard.assert_not_called()
-        set_scope.assert_not_called()
-        notify.assert_not_called()
-        mgmt.refresh_from_db()
-        self.assertEqual(mgmt.nso_device_name, "cache-rekeyed")
-        self.assertTrue(mgmt.source_rekey_pending)
-        self.assertEqual(mgmt.adapter_device_id, 196)
-        revisions_after = {
-            key: NSOIntentRevision.objects.get(device_id=key[0], scope=key[1]).revision for key in revision_keys
-        }
-        self.assertEqual(revisions_after, revisions_before)
-
-    def test_a_stale_snapshot_cannot_overwrite_a_remapped_adapter_id(self):
-        from netbox_nso_plugin import intent_state
-        from netbox_nso_plugin.models import NSODeviceManagement, NSOIntentRevision
-        from netbox_nso_plugin.sync_cache import reconcile_device_links
-
-        mgmt = self._mgmt("cache-stale-adapter-id", 196)
-        snapshot = (
-            [mgmt],
-            {
-                196: {
-                    "id": 196,
-                    "nso_instance": "other-instance",
-                    "nso_device_name": "other-device",
-                    "netbox_device_id": None,
-                }
-            },
-            {},
-        )
-        revision_keys = intent_state.footprint_for_instance(mgmt).revision_keys
-        revisions_before = {
-            key: NSOIntentRevision.objects.get(device_id=key[0], scope=key[1]).revision for key in revision_keys
-        }
-        real_footprint_for_instance = intent_state.footprint_for_instance
-
-        def remap_before_acquisition(instance):
-            mirror_update(NSODeviceManagement.objects.get(pk=mgmt.pk), adapter_device_id=197)
-            return real_footprint_for_instance(instance)
-
-        with (
-            patch("netbox_nso_plugin.intent_state.footprint_for_instance", side_effect=remap_before_acquisition),
-            patch("netbox_nso_plugin.adapter_client.onboard_device", return_value={"id": 198}) as onboard,
-            patch("netbox_nso_plugin.adapter_client.set_scope") as set_scope,
-            patch("netbox_nso_plugin.adapter_client.sync_notify") as notify,
-            self.captureOnCommitCallbacks(execute=True),
-        ):
-            broken, attempted = reconcile_device_links(NSODeviceManagement.objects.all(), snapshot=snapshot)
-
-        mgmt.refresh_from_db()
-        self.assertEqual(mgmt.adapter_device_id, 197)
-        self.assertEqual((broken, attempted), (1, 0))
-        onboard.assert_not_called()
-        set_scope.assert_not_called()
-        notify.assert_not_called()
-        revisions_after = {
-            key: NSOIntentRevision.objects.get(device_id=key[0], scope=key[1]).revision for key in revision_keys
-        }
-        self.assertEqual(revisions_after, revisions_before)

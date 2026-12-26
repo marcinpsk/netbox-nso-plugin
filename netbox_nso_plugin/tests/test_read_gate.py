@@ -45,13 +45,12 @@ def _make_device(name):
 
 
 def _make_mgmt(device, adapter_device_id=None):
+    from ._link_case import mark_link_served
+
     inst, _ = NSOInstance.objects.get_or_create(name="rg-inst", defaults={"adapter_instance_id": "rg-inst"})
-    return NSODeviceManagement.objects.create(
-        device=device,
-        nso_instance=inst,
-        nso_device_name=device.name,
-        adapter_device_id=adapter_device_id if adapter_device_id is not None else device.pk,
-    )
+    management = NSODeviceManagement.objects.create(device=device, nso_instance=inst, nso_device_name=device.name)
+    adapter_device_id = adapter_device_id if adapter_device_id is not None else device.pk
+    return mark_link_served(management, adapter_device_id=adapter_device_id, source_epoch=None)
 
 
 #: Incarnation fixtures — UUIDs with distinct borns (the born ORDER is what matters).
@@ -104,6 +103,21 @@ def _synth(incarnation=_INC_A[0], incarnation_born=_INC_A[1]):
         incarnation_born=incarnation_born,
         read_at=None,
     )
+
+
+def _adopt_then_serve(mgmt, family, read_state, *, epoch, body=None):
+    """Read under a replaced store incarnation: the read waits for a link (#1930); serve it, then read again."""
+    from netbox_nso_plugin.read_gate import SKIPPED_UNAVAILABLE
+
+    from ._link_case import mark_link_served
+
+    fenced = publish_scope_observation(mgmt, family, read_state, _Recorder(), epoch=epoch)
+    assert fenced.disposition == SKIPPED_UNAVAILABLE, fenced
+    mgmt.refresh_from_db()
+    assert mgmt.source_rekey_pending and mgmt.link_owed, "the adoption did not fence the source"
+    mark_link_served(mgmt, source_epoch=None)
+    body = body or _Recorder()
+    return publish_scope_observation(mgmt, family, read_state, body, epoch=epoch), body
 
 
 class _Recorder:
@@ -459,11 +473,10 @@ class TestGateTransitions(TestCase):
             if not raced["done"]:
                 raced["done"] = True
                 # B adopts the NEWER incarnation and applies the SAME attempt number
-                publish_scope_observation(
+                _adopt_then_serve(
                     mgmt,
                     family,
                     _rs(attempt_id=5, incarnation=_INC_B[0], incarnation_born=_INC_B[1]),
-                    _Recorder(),
                     epoch=epoch,
                 )
             return decision
@@ -569,6 +582,9 @@ class TestIncarnationAdoption(TestCase):
         body = body or _Recorder()
         return publish_scope_observation(self.mgmt, family, read_state, body, epoch=self.epoch), body
 
+    def _adopt(self, read_state, family="bfd", body=None):
+        return _adopt_then_serve(self.mgmt, family, read_state, epoch=self.epoch, body=body)
+
     def _observe(self, families):
         from netbox_nso_plugin.read_gate import observe_aggregate
 
@@ -579,24 +595,61 @@ class TestIncarnationAdoption(TestCase):
 
         return NSOFamilyReadState.objects.get(management=self.mgmt, family=family)
 
-    def test_new_incarnation_starts_a_new_source_epoch_domain(self):
-        from netbox_nso_plugin.read_gate import RAN
+    def test_a_new_incarnation_waits_for_a_link_that_confirms_its_source(self):
+        """#1930 F2: a restored store's source epoch is admitted only after a served link confirms it."""
+        from netbox_nso_plugin.read_gate import RAN, SKIPPED_UNAVAILABLE
+
+        from ._link_case import mark_link_served
 
         result, _ = self._run(_rs(attempt_id=5, source_epoch=5))
         self.assertEqual(result.disposition, RAN)
-        result, body = self._run(
-            _rs(
-                attempt_id=1,
-                source_epoch=1,
-                incarnation=_INC_B[0],
-                incarnation_born=_INC_B[1],
-            )
-        )
-        self.assertEqual(result.disposition, RAN)
-        self.assertEqual(body.calls, 1)
-        self.mgmt.refresh_from_db()
-        self.assertEqual(self.mgmt.adapter_incarnation, _INC_B[0])
-        self.assertEqual(self.mgmt.adapter_source_epoch, 1)
+        restored = _rs(attempt_id=1, source_epoch=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1])
+        result, body = self._run(restored)
+        self.assertEqual((result.disposition, body.calls), (SKIPPED_UNAVAILABLE, 0))
+        m = self._mgmt()
+        self.assertEqual(m.adapter_incarnation, _INC_B[0])
+        self.assertTrue(m.source_rekey_pending)
+        self.assertTrue(m.link_owed)
+        self.assertIsNone(m.adapter_source_epoch)
+        result, body = self._run(restored)
+        self.assertEqual((result.disposition, body.calls), (SKIPPED_UNAVAILABLE, 0), "the read ran before the link")
+
+        mark_link_served(self.mgmt, adapter_device_id=self.epoch, source_epoch=1)
+        result, body = self._run(restored)
+        self.assertEqual((result.disposition, body.calls), (RAN, 1))
+        self.assertEqual(self._mgmt().adapter_source_epoch, 1)
+
+    def test_a_first_adoption_keeps_the_epoch_a_served_link_recorded(self):
+        """#1930 F2: a delayed epoch-1 read after a served rekey to epoch 2 neither runs nor lowers the floor."""
+        from netbox_nso_plugin.read_gate import RAN, SKIPPED_STALE_ATTEMPT, SKIPPED_UNAVAILABLE
+
+        from ._link_case import mark_link_served
+
+        mark_link_served(self.mgmt, adapter_device_id=self.epoch, source_epoch=2)
+        self.assertEqual(self.mgmt.adapter_incarnation, "")
+        result, body = self._run(_rs(attempt_id=1, source_epoch=1))
+        self.assertIn(result.disposition, (SKIPPED_UNAVAILABLE, SKIPPED_STALE_ATTEMPT))
+        self.assertEqual(body.calls, 0)
+        m = self._mgmt()
+        self.assertTrue(m.link_owed, "an epoch below the linked one did not ask the link to confirm the source")
+        self.assertNotEqual(m.adapter_source_epoch, 1)
+
+        mark_link_served(self.mgmt, adapter_device_id=self.epoch, source_epoch=2)
+        result, body = self._run(_rs(attempt_id=1, source_epoch=1))
+        self.assertEqual((result.disposition, body.calls), (SKIPPED_STALE_ATTEMPT, 0))
+        result, body = self._run(_rs(attempt_id=2, source_epoch=2))
+        self.assertEqual((result.disposition, body.calls), (RAN, 1))
+
+    def test_a_first_adoption_at_the_linked_epoch_runs_at_once(self):
+        """A new device's first read at the epoch its link recorded needs no second link."""
+        from netbox_nso_plugin.read_gate import RAN
+
+        from ._link_case import mark_link_served
+
+        mark_link_served(self.mgmt, adapter_device_id=self.epoch, source_epoch=3)
+        result, body = self._run(_rs(attempt_id=1, source_epoch=3))
+        self.assertEqual((result.disposition, body.calls), (RAN, 1))
+        self.assertFalse(self._mgmt().link_owed)
 
     def _mgmt(self):
         self.mgmt.refresh_from_db()
@@ -611,7 +664,7 @@ class TestIncarnationAdoption(TestCase):
     def test_newer_born_adopts_and_resets_all_family_rows(self):
         self._run(_rs(attempt_id=5), family="bfd")
         self._run(_rs(attempt_id=6), family="ospf")
-        result, body = self._run(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="bfd")
+        result, body = self._adopt(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="bfd")
         from netbox_nso_plugin.read_gate import RAN
 
         self.assertEqual(result.disposition, RAN)
@@ -676,7 +729,7 @@ class TestIncarnationAdoption(TestCase):
     def test_reset_marker_clears_when_last_blank_family_reobserves(self):
         self._run(_rs(attempt_id=5), family="bfd")
         self._run(_rs(attempt_id=6), family="ospf")
-        self._run(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="bfd")
+        self._adopt(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="bfd")
         self._run(_rs(attempt_id=2, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="ospf")
         m = self._mgmt()
         self.assertIsNone(m.reset_pending_born)
@@ -687,7 +740,7 @@ class TestIncarnationAdoption(TestCase):
         family row is blank the marker clears (per-family states take over)."""
         self._run(_rs(attempt_id=5), family="bfd")
         self._run(_rs(attempt_id=6), family="ospf")
-        self._run(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="bfd")
+        self._adopt(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="bfd")
         self.assertIsNotNone(self._mgmt().reset_pending_born)
         self._observe({"ospf": _synth(incarnation=_INC_B[0], incarnation_born=_INC_B[1])})
         self.assertIsNone(self._mgmt().reset_pending_born)
@@ -697,7 +750,7 @@ class TestIncarnationAdoption(TestCase):
         that already points at a NEWER incarnation D."""
         self._run(_rs(attempt_id=5), family="bfd")
         self._run(_rs(attempt_id=6), family="ospf")
-        self._run(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="bfd")
+        self._adopt(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="bfd")
         self._observe({"bfd": _synth(incarnation=_INC_D[0], incarnation_born=_INC_D[1])})
         self._run(_rs(attempt_id=2, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="ospf")
         m = self._mgmt()
@@ -725,7 +778,7 @@ class TestIncarnationAdoption(TestCase):
         # order 1: family bfd sees the new incarnation first, then ospf
         self._run(_rs(attempt_id=5), family="bfd")
         self._run(_rs(attempt_id=5), family="ospf")
-        self._run(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="bfd")
+        self._adopt(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="bfd")
         self._run(_rs(attempt_id=2, incarnation=_INC_B[0], incarnation_born=_INC_B[1]), family="ospf")
         m = self._mgmt()
         self.assertEqual(m.adapter_incarnation, _INC_B[0])
@@ -778,7 +831,7 @@ class TestIncarnationAdoption(TestCase):
         result, _ = self._run(_rs(attempt_id=2, incarnation=_INC_C[0], incarnation_born=_INC_C[1]))
         self.assertEqual(result.disposition, SKIPPED_STALE_ATTEMPT)
         # a strictly-later born adopts and clears the conflict
-        result, _ = self._run(_rs(attempt_id=1, incarnation=_INC_D[0], incarnation_born=_INC_D[1]))
+        result, _ = self._adopt(_rs(attempt_id=1, incarnation=_INC_D[0], incarnation_born=_INC_D[1]))
         self.assertEqual(result.disposition, RAN)
         m = self._mgmt()
         self.assertEqual(m.adapter_incarnation, _INC_D[0])
@@ -809,7 +862,7 @@ class TestIncarnationAdoption(TestCase):
         self.assertEqual(r.disposition, SKIPPED_STALE_ATTEMPT)
         self.assertEqual(body.calls, 0)
         # D's exact adoption passes (30 > 20) and clears pending + conflict
-        r, body = self._run(_rs(attempt_id=1, incarnation=_INC_D[0], incarnation_born=_INC_D[1]))
+        r, body = self._adopt(_rs(attempt_id=1, incarnation=_INC_D[0], incarnation_born=_INC_D[1]))
         self.assertEqual(r.disposition, RAN)
         self.assertEqual(body.calls, 1)
         m = self._mgmt()
@@ -846,13 +899,13 @@ class TestIncarnationAdoption(TestCase):
         m = self._mgmt()
         self.assertEqual(m.reset_pending_incarnation, _INC_D[0])  # not regressed
         # B adopts (20 > 10, no conflict) but pending D survives (20 < 30)
-        r, _ = self._run(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]))
+        r, _ = self._adopt(_rs(attempt_id=1, incarnation=_INC_B[0], incarnation_born=_INC_B[1]))
         self.assertEqual(r.disposition, RAN)
         m = self._mgmt()
         self.assertEqual(m.adapter_incarnation, _INC_B[0])
         self.assertEqual(m.reset_pending_incarnation, _INC_D[0])
         # only adoption ≥ C/D born clears
-        r, _ = self._run(_rs(attempt_id=1, incarnation=_INC_D[0], incarnation_born=_INC_D[1]))
+        r, _ = self._adopt(_rs(attempt_id=1, incarnation=_INC_D[0], incarnation_born=_INC_D[1]))
         self.assertEqual(r.disposition, RAN)
         self.assertEqual(self._mgmt().reset_pending_incarnation, "")
 
@@ -1455,7 +1508,7 @@ class TestQueuedCarrierArbiter(TestCase):
 
 class TestOrchestratedOverwrites(_CascadeFlushMixin, TransactionTestCase):
     def setUp(self):
-        with patch("netbox_nso_plugin.signals._sync_committed_scope_to_adapter"), transaction.atomic():
+        with transaction.atomic():
             self.mgmt = _make_mgmt(_make_device(f"rg-orch-{uuid.uuid4().hex[:8]}"))
         self.epoch = self.mgmt.adapter_device_id
         self.conn = _redis()

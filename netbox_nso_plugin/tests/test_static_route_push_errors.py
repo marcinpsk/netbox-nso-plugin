@@ -22,10 +22,18 @@ from django.db import connection
 from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 
-from ._static_route_case import PUT, _fixtures, _make_device, _make_mgmt, _own, _route
+from ._link_case import mark_link_served
+from ._static_route_case import PUT, _fixtures, _make_device, _own, _route
+from ._static_route_case import _make_mgmt as _make_unlinked_mgmt
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
 PUT_VLAN = "netbox_nso_plugin.adapter_client.put_vlan_intent"
+
+
+def _make_mgmt(device, tag: str, adapter_device_id: int):
+    """Create a management row whose adapter link is served."""
+    management = _make_unlinked_mgmt(device, tag, adapter_device_id)
+    return mark_link_served(management, adapter_device_id=adapter_device_id, source_epoch=None)
 
 
 def _adapter_error(message, code, detail):
@@ -97,15 +105,6 @@ def _record(mgmt, scope="static_route"):
 
 class TestIntentPushRejectionRecord(IntentPushResetMixin, TestCase):
     """P6.1, P6.3, P6.4, P6.5: what gets persisted, and what deliberately does not."""
-
-    def test_management_mirror_allowlist_names_only_model_fields(self):
-        from netbox_nso_plugin.models import NSODeviceManagement
-        from netbox_nso_plugin.signals import _MANAGEMENT_MIRROR_FIELDS
-
-        model_fields = {field.name for field in NSODeviceManagement._meta.concrete_fields}
-
-        self.assertTrue(_MANAGEMENT_MIRROR_FIELDS)
-        self.assertLessEqual(_MANAGEMENT_MIRROR_FIELDS, model_fields)
 
     @classmethod
     def setUpTestData(cls):
@@ -352,20 +351,14 @@ class TestPushRecordSurvivesFullSaves(IntentPushResetMixin, TestCase):
                 self.assertEqual(_allocate_push_attempt(self.device.pk, "static_route"), 2)
             return execute(sql, params, many, context)
 
-        with (
-            patch("netbox_nso_plugin.adapter_client.set_scope", return_value={}) as set_scope,
-            patch("netbox_nso_plugin.adapter_client.sync_notify", return_value={}) as sync_notify,
-            self.captureOnCommitCallbacks(execute=True),
-            connection.execute_wrapper(allocate_before_preimage),
-        ):
+        with self.captureOnCommitCallbacks(execute=True), connection.execute_wrapper(allocate_before_preimage):
             save_management(stale)
 
         self.assertEqual(len(allocations), 1)
         self.mgmt.refresh_from_db()
         self.assertEqual(self.mgmt.intent_push_attempts["static_route"], 2)
-        self.assertEqual(self.mgmt.adapter_link_error, "")
-        set_scope.assert_called_once()
-        sync_notify.assert_called_once_with(self.mgmt.adapter_device_id)
+        # #1930: only the link runner writes the link error; a full save keeps it.
+        self.assertEqual(self.mgmt.adapter_link_error, "Previous link failed")
 
 
 class TestIntentPushRejectionConcurrency(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):

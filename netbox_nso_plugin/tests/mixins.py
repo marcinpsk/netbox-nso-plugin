@@ -91,19 +91,21 @@ def _deliver_scheduled_keys():
     it is not used at all: the real drain runs.
     """
     from netbox_nso_plugin import delivery, drain, outbox, signals
-    from netbox_nso_plugin.models import NSODeviceManagement, NSOIntentOutboxEntry, NSOIntentOutboxState
+    from netbox_nso_plugin.models import LINK_READY, NSODeviceManagement, NSOIntentOutboxEntry, NSOIntentOutboxState
 
     keys = signals._pending_intent_keys()
     claimed = sorted(keys)
     keys.clear()
     for device_id, scope in claimed:
-        adapter_device_id = (
-            NSODeviceManagement.objects.filter(device_id=device_id, adapter_device_id__isnull=False)
-            .values_list("adapter_device_id", flat=True)
+        # As drain._claim_locked: only a served link receives intent (#1930).
+        linked = (
+            NSODeviceManagement.objects.filter(LINK_READY, device_id=device_id)
+            .values_list("adapter_device_id", "link_control_seq")
             .first()
         )
-        if adapter_device_id is None:
+        if linked is None:
             continue
+        adapter_device_id, link_control_seq = linked
         rows = list(
             NSOIntentOutboxEntry.objects.filter(
                 device_id=device_id, scope=scope, consumed_by_push_seq__isnull=True
@@ -127,6 +129,7 @@ def _deliver_scheduled_keys():
                 rendered.payload,
                 mark=mark,
                 deletions=list(folded.queued.values()),
+                link_control_seq=link_control_seq,
             )
         except Exception:  # noqa: BLE001 (one key's failure must not abort its siblings)
             logger.exception("test delivery failed for %s/%s", device_id, scope)

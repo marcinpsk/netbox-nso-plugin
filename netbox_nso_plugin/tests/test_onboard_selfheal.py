@@ -33,7 +33,7 @@ class TestOnboardTabSelfHeal(ViewTestBase):
         dev = Device.objects.create(
             name=name, device_type=self.device.device_type, role=self.device.role, site=self.device.site
         )
-        # Created 'provisioning' → the post_save signal is gated (no adapter call yet).
+        # A 'provisioning' row owes no link yet.
         mgmt = NSODeviceManagement.objects.create(
             device=dev,
             nso_instance=self.nso_instance,
@@ -44,23 +44,16 @@ class TestOnboardTabSelfHeal(ViewTestBase):
         return dev, mgmt, open_provision_attempt(mgmt, job_id=job_id)
 
     @patch("netbox_nso_plugin.adapter_client.get_device", side_effect=AdapterError("no adapter"))
-    @patch("netbox_nso_plugin.adapter_client.sync_notify", return_value=None)
-    @patch("netbox_nso_plugin.adapter_client.set_scope")
-    @patch("netbox_nso_plugin.adapter_client.onboard_device", return_value={"id": 4242})
     @patch("netbox_nso_plugin.adapter_client.get_provision_attempt", return_value=_SUCCEEDED_OK)
-    def test_tab_render_advances_finished_row(self, _attempt, onboard, _scope, _notify, _dev):
-        """GET on the device NSO tab flips a finished provisioning row to ready and maps it."""
+    def test_tab_render_advances_finished_row(self, _attempt, _dev):
+        """GET on the device NSO tab flips a finished provisioning row to ready; its link is then owed."""
         dev, mgmt, _tombstone = self._provisioning_device("tab-heal-rtr")
-        # The adapter push is deferred to transaction.on_commit (signals.py
-        # sync_scope_to_adapter); TestCase rolls its transaction back, so without this the
-        # callback never runs and onboard_device is never called.
-        with self.captureOnCommitCallbacks(execute=True):
-            resp = self.client.get(f"/dcim/devices/{dev.pk}/nso/")
+        resp = self.client.get(f"/dcim/devices/{dev.pk}/nso/")
         self.assertEqual(resp.status_code, 200)
         mgmt.refresh_from_db()
-        self.assertEqual(mgmt.onboard_status, "")  # advanced to ready
-        onboard.assert_called_once()  # the gated adapter-push signal re-fired
-        self.assertEqual(mgmt.adapter_device_id, 4242)  # device now mapped in the adapter
+        self.assertEqual(mgmt.onboard_status, "")
+        self.assertTrue(mgmt.link_owed)
+        self.assertIsNone(mgmt.adapter_device_id)
 
     @patch("netbox_nso_plugin.adapter_client.get_provision_attempt", return_value={"status": "running"})
     def test_tab_render_leaves_running_row_provisioning(self, _attempt):
@@ -70,7 +63,8 @@ class TestOnboardTabSelfHeal(ViewTestBase):
         self.assertEqual(resp.status_code, 200)
         mgmt.refresh_from_db()
         self.assertEqual(mgmt.onboard_status, "provisioning")
-        self.assertIsNone(mgmt.adapter_device_id)  # signal still gated
+        self.assertIsNone(mgmt.adapter_device_id)
+        self.assertFalse(mgmt.link_owed)
 
     @patch("netbox_nso_plugin.adapter_client.get_device", side_effect=AdapterError("no adapter"))
     @patch("netbox_nso_plugin.adapter_client.get_provision_attempt", side_effect=AdapterError("adapter down"))
@@ -101,10 +95,7 @@ class TestAdvanceStaleOnboardingSweep(TestCase):
         )
         return mgmt, open_provision_attempt(mgmt, job_id=job_id)
 
-    @patch("netbox_nso_plugin.adapter_client.sync_notify", return_value=None)
-    @patch("netbox_nso_plugin.adapter_client.set_scope")
-    @patch("netbox_nso_plugin.adapter_client.onboard_device", return_value={"id": 501})
-    def test_sweep_advances_finished_leaves_running(self, onboard, _scope, _notify):
+    def test_sweep_advances_finished_leaves_running(self):
         """Sweep advances the row whose job finished, leaves the still-running one alone."""
         from netbox_nso_plugin.onboarding import advance_stale_onboarding_rows
 
@@ -114,25 +105,18 @@ class TestAdvanceStaleOnboardingSweep(TestCase):
         def fake_get_attempt(attempt_id):
             return _SUCCEEDED_OK if attempt_id == done_attempt.provision_attempt_id else {"status": "running"}
 
-        with (
-            patch("netbox_nso_plugin.adapter_client.get_provision_attempt", side_effect=fake_get_attempt),
-            # The mapping push is an on_commit callback. Execute it inside the test transaction.
-            self.captureOnCommitCallbacks(execute=True),
-        ):
+        with patch("netbox_nso_plugin.adapter_client.get_provision_attempt", side_effect=fake_get_attempt):
             checked, advanced = advance_stale_onboarding_rows(deadline=time.monotonic() + 600)
 
         self.assertEqual((checked, advanced), (2, 1))
         done.refresh_from_db()
         running.refresh_from_db()
         self.assertEqual(done.onboard_status, "")
-        self.assertEqual(done.adapter_device_id, 501)
+        self.assertTrue(done.link_owed)
         self.assertEqual(running.onboard_status, "provisioning")
-        onboard.assert_called_once()  # only the finished row fired the mapping signal
+        self.assertFalse(running.link_owed)
 
-    @patch("netbox_nso_plugin.adapter_client.sync_notify", return_value=None)
-    @patch("netbox_nso_plugin.adapter_client.set_scope")
-    @patch("netbox_nso_plugin.adapter_client.onboard_device", return_value={"id": 777})
-    def test_sweep_isolates_row_errors(self, _onboard, _scope, _notify):
+    def test_sweep_isolates_row_errors(self):
         """One row raising must not abort the sweep — the healthy row still advances."""
         from netbox_nso_plugin.onboarding import advance_stale_onboarding_rows
 
@@ -220,6 +204,30 @@ class TestAdvanceStaleOnboardingSweep(TestCase):
                 self.assertEqual(mgmt.onboard_status, "provision_failed")
                 self.assertTrue(mgmt.onboard_error)
 
+    def test_a_row_moved_after_its_completion_reports_gone(self):
+        """The poll reloads the row only while it belongs to the device that the caller read."""
+        from netbox_nso_plugin import provision_lifecycle
+        from netbox_nso_plugin.onboarding import advance_provisioning
+
+        mgmt, _attempt = self._provisioning("sweep-moved", "J-MOVED")
+        other = _device("sweep-moved-other")
+        real_sweep = provision_lifecycle.sweep_provision_tombstones
+
+        def complete_then_move(*args, **kwargs):
+            outcome = real_sweep(*args, **kwargs)
+            NSODeviceManagement.objects.filter(pk=mgmt.pk).update(device_id=other.pk, onboard_error="moved row")
+            return outcome
+
+        with (
+            patch("netbox_nso_plugin.adapter_client.get_provision_attempt", return_value=_SUCCEEDED_OK),
+            patch("netbox_nso_plugin.provision_lifecycle.sweep_provision_tombstones", side_effect=complete_then_move),
+        ):
+            result = advance_provisioning(mgmt)
+
+        self.assertEqual(result, {"status": "deleted", "error": None})
+        self.assertNotEqual(mgmt.onboard_error, "moved row")
+        self.assertEqual(NSODeviceManagement.objects.get(pk=mgmt.pk).device_id, other.pk)
+
     def test_untracked_failure_does_not_overwrite_concurrent_completion(self):
         from netbox_nso_plugin.management_lifecycle import save_management
         from netbox_nso_plugin.onboarding import advance_provisioning
@@ -286,12 +294,9 @@ class TestProvisionTombstoneSweepJob(TestCase):
     def setUpTestData(cls):
         cls.instance = NSOInstance.objects.create(name="advjob", adapter_instance_id="advjob")
 
-    @patch("netbox_nso_plugin.adapter_client.sync_notify", return_value=None)
-    @patch("netbox_nso_plugin.adapter_client.set_scope")
-    @patch("netbox_nso_plugin.adapter_client.onboard_device", return_value={"id": 909})
     @patch("netbox_nso_plugin.adapter_client.get_provision_attempt", return_value=_SUCCEEDED_OK)
-    def test_run_sweep_flips_ready_and_maps(self, _attempt, onboard, _scope, _notify):
-        """The job advances a finished attempt and fires the mapping signal."""
+    def test_run_sweep_flips_ready_and_owes_the_link(self, _attempt):
+        """The job advances a finished attempt; the link is then owed, not run inline."""
         from netbox_nso_plugin.reconcile import run_provision_tombstone_sweep
 
         dev = _device("advjob-rtr")
@@ -303,12 +308,11 @@ class TestProvisionTombstoneSweepJob(TestCase):
             onboard_job_id="J1",
         )
         tombstone = open_provision_attempt(mgmt, job_id="J1")
-        with self.captureOnCommitCallbacks(execute=True):
-            run_provision_tombstone_sweep(tombstone.provision_attempt_id)
+        run_provision_tombstone_sweep(tombstone.provision_attempt_id)
         mgmt.refresh_from_db()
         self.assertEqual(mgmt.onboard_status, "")
-        self.assertEqual(mgmt.adapter_device_id, 909)
-        onboard.assert_called_once()
+        self.assertTrue(mgmt.link_owed)
+        self.assertIsNone(mgmt.adapter_device_id)
 
     def test_run_sweep_missing_attempt_is_noop(self):
         """An unknown attempt is a safe no-op."""

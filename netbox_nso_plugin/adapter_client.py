@@ -121,17 +121,33 @@ def push_seq(seq: int):
         _push_seq.reset(token)
 
 
+# The adapter control state an intent delivery was formed under (#1930). Every in-protocol
+# intent PUT carries it as ``X-Link-Control-Seq``; the adapter refuses another value.
+_link_control_seq = contextvars.ContextVar("nso_link_control_seq", default=None)
+
+
+@contextmanager
+def link_control_seq(seq: int):
+    """Carry *seq* as ``X-Link-Control-Seq`` on every adapter request made in this context."""
+    if type(seq) is not int or seq < 0:
+        raise ValueError("a link control sequence must be a non-negative integer")
+    token = _link_control_seq.set(seq)
+    try:
+        yield
+    finally:
+        _link_control_seq.reset(token)
+
+
 _CACHE_TTL = 30  # seconds
 _cfg_cache: dict = {}
 _cfg_cache_lock = threading.Lock()
 _cfg_cache_generation = 0
-# Distinguishes "caller did not supply this field" (omit → adapter preserves it) from an
-# explicit ``None`` (send null → adapter clears it). Used by set_scope's failover IPs.
-_UNSET = object()
 # Connect phase is capped well below the (longer) read timeout so a genuinely
 # unreachable adapter fails fast, while a connected-but-slow adapter still gets
 # the full read window before we conclude it is hung.
 _CONNECT_TIMEOUT = 5  # seconds
+# One link or retirement request can take 32 s plus a commit on the adapter (api-contract.md, Link).
+LINK_REQUEST_TIMEOUT = 40  # seconds
 # The live store incarnation, served on the job collection's 200s. Named once here so the
 # consumer and the adapter cannot drift on the spelling.
 STORE_INCARNATION_HEADER = "X-Store-Incarnation"
@@ -685,6 +701,18 @@ def _send(method, url, *, read, **kwargs):
     return resp
 
 
+def _request_headers(cfg, extra) -> dict:
+    """Return one request's headers: the bearer token, the caller's headers and this context's sequences."""
+    headers = {"Authorization": f"Bearer {cfg['token']}", "Content-Type": "application/json", **(extra or {})}
+    seq = _push_seq.get()
+    if seq is not None:
+        headers["X-Push-Seq"] = str(seq)
+    control_seq = _link_control_seq.get()
+    if control_seq is not None:
+        headers["X-Link-Control-Seq"] = str(control_seq)
+    return headers
+
+
 def _request_response(method, path, *, read=None, **kwargs):
     """Send one adapter request and return the raw response, for callers that read a header.
 
@@ -701,12 +729,8 @@ def _request_response(method, path, *, read=None, **kwargs):
         raise AdapterError("Adapter token is not configured.", code="configuration_error")
 
     url = f"{cfg['url']}{path}"
-    headers = {"Authorization": f"Bearer {cfg['token']}", "Content-Type": "application/json"}
+    headers = _request_headers(cfg, kwargs.pop("extra_headers", None))
     _attach_serialized_json(kwargs)
-
-    seq = _push_seq.get()
-    if seq is not None:
-        headers["X-Push-Seq"] = str(seq)
 
     if _store_only_push.get():
         params = dict(kwargs.pop("params", None) or {})
@@ -783,19 +807,6 @@ def _request_response(method, path, *, read=None, **kwargs):
     return resp
 
 
-def onboard_device(nso_instance, nso_device_name, netbox_device_id):
-    """POST /api/v1/devices — onboard a device."""
-    return _request(
-        "POST",
-        "/api/v1/devices",
-        json={
-            "nso_instance": nso_instance,
-            "nso_device_name": nso_device_name,
-            "netbox_device_id": netbox_device_id,
-        },
-    )
-
-
 def provision_device(
     nso_instance,
     device_name,
@@ -804,15 +815,17 @@ def provision_device(
     authgroup,
     *,
     provision_attempt_id,
+    netbox_device_id,
+    link_seq,
     admin_state="unlocked",
     sync=True,
     oob_ip=None,
 ):
-    """POST /api/v1/devices/provision — create the device in NSO and bring it up.
+    """POST /api/v1/devices/provision: create the device in NSO, bring it up and map it.
 
-    Returns {"ok", "steps", "device_id"}. ``netbox_device_id`` is intentionally
-    omitted: the plugin creates the NSODeviceManagement row afterwards, whose
-    post_save signal does the adapter mapping + scope + sync-notify.
+    The mapping step consults the link fence of *netbox_device_id* as the operation
+    ``("provision", provision_attempt_id)`` with *link_seq*, which the attempt allocated when it
+    was created and resends on every retry (api-contract.md, provision ``link_seq``).
 
     ``oob_ip`` (optional) is the device's out-of-band fallback address. When set, the
     adapter probes the primary first and, if unreachable, bootstraps NSO over OOB so a
@@ -827,6 +840,8 @@ def provision_device(
         "authgroup": authgroup,
         "admin_state": admin_state,
         "sync": sync,
+        "netbox_device_id": int(netbox_device_id),
+        "link_seq": int(link_seq),
     }
     if oob_ip is not None:
         payload["oob_ip"] = oob_ip
@@ -913,27 +928,6 @@ class AdapterControlState:
         )
 
 
-def set_scope(
-    adapter_device_id, attributes, auto_apply=False, sync_before_apply=True, *, primary_ip=_UNSET, oob_ip=_UNSET
-):
-    """PUT /api/v1/devices/{id}/scope — update managed attributes and settings.
-
-    ``primary_ip`` / ``oob_ip`` (optional) carry the device's management addresses for the
-    failover loop. They follow explicit-null semantics: pass a host string to set, ``None``
-    to clear, or omit entirely (``_UNSET``) to leave the adapter's stored value untouched.
-    """
-    payload = {
-        "attributes": attributes,
-        "auto_apply": auto_apply,
-        "sync_before_apply": sync_before_apply,
-    }
-    if primary_ip is not _UNSET:
-        payload["primary_ip"] = primary_ip
-    if oob_ip is not _UNSET:
-        payload["oob_ip"] = oob_ip
-    return _request("PUT", f"/api/v1/devices/{adapter_device_id}/scope", json=payload)
-
-
 def get_scope(adapter_device_id):
     """GET /api/v1/devices/{id}/scope."""
     return _request("GET", f"/api/v1/devices/{adapter_device_id}/scope")
@@ -944,36 +938,9 @@ def get_control_state(adapter_device_id) -> AdapterControlState:
     return AdapterControlState.from_adapter(get_device(adapter_device_id), get_scope(adapter_device_id))
 
 
-def set_control_state(adapter_device_id, state: AdapterControlState):
-    """Write one canonical adapter control state."""
-    return set_scope(
-        adapter_device_id,
-        list(state.managed_attributes),
-        auto_apply=state.auto_apply,
-        sync_before_apply=state.sync_before_apply,
-        primary_ip=state.primary_ip,
-        oob_ip=state.oob_ip,
-    )
-
-
-def patch_device(adapter_device_id, nso_instance=None, nso_device_name=None):
-    """PATCH /api/v1/devices/{id} — re-key device mapping."""
-    payload = {}
-    if nso_instance is not None:
-        payload["nso_instance"] = nso_instance
-    if nso_device_name is not None:
-        payload["nso_device_name"] = nso_device_name
-    return _request("PATCH", f"/api/v1/devices/{adapter_device_id}", json=payload)
-
-
-def delete_device(adapter_device_id):
-    """DELETE /api/v1/devices/{id} — offboard device."""
-    _request("DELETE", f"/api/v1/devices/{adapter_device_id}")
-
-
 def delete_provisioned_device(adapter_device_id):
-    """Offboard the device created by one completed provision attempt."""
-    delete_device(adapter_device_id)
+    """DELETE /api/v1/devices/{id}: offboard the device of one completed provision attempt (#1937)."""
+    _request("DELETE", f"/api/v1/devices/{adapter_device_id}")
 
 
 def get_device(adapter_device_id):
@@ -984,6 +951,76 @@ def get_device(adapter_device_id):
 def list_devices():
     """GET /api/v1/devices — every device the adapter knows, across all NSO instances."""
     return _request("GET", "/api/v1/devices")
+
+
+_LINK_FLAGS = ("created", "rebound", "identity_changed")
+
+
+def _positive_int(value) -> bool:
+    return type(value) is int and value > 0
+
+
+def _validated_link(answer, link_seq: int) -> dict:
+    """Validate one link answer for the request sent under *link_seq*, or refuse it as an invalid response."""
+    answer = _document(answer, "link response")
+    integers = ("device_id", "source_epoch", "link_seq", "sync_job_id")
+    if not all(_positive_int(answer.get(name)) for name in integers):
+        raise AdapterError("Adapter returned a malformed link response.", code="invalid_response")
+    if answer["link_seq"] != link_seq:
+        raise AdapterError("Adapter answered a link request with another link sequence.", code="invalid_response")
+    if type(answer.get("control_link_seq")) is not int or answer["control_link_seq"] < 0:
+        raise AdapterError("Adapter returned a malformed link control sequence.", code="invalid_response")
+    if not all(type(answer.get(name)) is bool for name in _LINK_FLAGS):
+        raise AdapterError("Adapter returned malformed link flags.", code="invalid_response")
+    return answer
+
+
+def link_device(netbox_device_id: int, body: dict, *, link_seq: int) -> dict:
+    """PUT /api/v1/netbox-devices/{N}/link: bind one management row and replace its control (#1930)."""
+    link_seq = int(link_seq)
+    answer = _request(
+        "PUT",
+        f"/api/v1/netbox-devices/{int(netbox_device_id)}/link",
+        json=body,
+        extra_headers={"X-Link-Seq": str(link_seq)},
+        timeout=(_CONNECT_TIMEOUT, LINK_REQUEST_TIMEOUT),
+    )
+    return _validated_link(answer, link_seq)
+
+
+def unlink_device(netbox_device_id: int, body: dict, *, link_seq: int) -> dict:
+    """DELETE /api/v1/netbox-devices/{N}/link: retire the adapter device of N by compare-and-set (#1930)."""
+    link_seq = int(link_seq)
+    answer = _document(
+        _request(
+            "DELETE",
+            f"/api/v1/netbox-devices/{int(netbox_device_id)}/link",
+            json=body,
+            extra_headers={"X-Link-Seq": str(link_seq)},
+            timeout=(_CONNECT_TIMEOUT, LINK_REQUEST_TIMEOUT),
+        ),
+        "retirement response",
+    )
+    device_id = answer.get("device_id")
+    outcome = answer.get("outcome")
+    if (
+        not isinstance(outcome, str)
+        or outcome not in {"retired", "superseded"}
+        or not _positive_int(answer.get("link_seq"))
+        or answer["link_seq"] != link_seq
+        or (device_id is not None and not _positive_int(device_id))
+    ):
+        raise AdapterError("Adapter returned a malformed retirement response.", code="invalid_response")
+    return answer
+
+
+def get_link_fence() -> int:
+    """GET /api/v1/netbox-devices/link-fence: the highest sequence any adapter link fence holds."""
+    answer = _document(_request("GET", "/api/v1/netbox-devices/link-fence"), "link fence")
+    value = answer.get("max_link_seq")
+    if type(value) is not int or value < 0:
+        raise AdapterError("Adapter returned a malformed link fence.", code="invalid_response")
+    return value
 
 
 def get_intent_receipts(*, device_id: int | None = None, section: str | None = None) -> dict:
@@ -1440,20 +1477,6 @@ def get_device_apply_state(adapter_device_id: int) -> dict:
     if any(type(job_id) is not int for job_id in state["held_jobs"]) or state["pending_generations"] < 0:
         raise AdapterError("Adapter returned malformed Apply state counters.", code="invalid_response")
     return state
-
-
-def sync_notify(adapter_device_id):
-    """POST /api/v1/devices/{id}/sync-notify — notify adapter of scope/intent change.
-
-    Triggers an immediate sync so the user sees results without waiting for the
-    scheduled poll. A 409 conflict returns the adapter's detail payload, which names the queued incumbent.
-    """
-    try:
-        return _request("POST", f"/api/v1/devices/{adapter_device_id}/sync-notify")
-    except AdapterError as exc:
-        if exc.code == "conflict":
-            return exc.detail  # existing job info — caller may log it
-        raise
 
 
 #: Members the adapter's JobOut model types ``dict | None`` (../nso-adapter/nso_adapter/api/jobs.py).

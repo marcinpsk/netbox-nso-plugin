@@ -40,19 +40,19 @@
 {% if mgmt %}
   {% include 'netbox_nso_plugin/inc/_intend_outcomes.html' %}
 
-  {# ── Adapter link/sync failure — managing this device couldn't reach the adapter ─────── #}
+  {# ── Adapter link: a refused or failed attempt, or link work that is still owed ─────── #}
   {% if mgmt.adapter_link_error %}
     <div class="alert alert-danger d-flex align-items-start mb-3" role="alert">
       <span class="mdi mdi-link-variant-off me-2 mt-1"></span>
       <div class="flex-grow-1">
         {% if mgmt.adapter_device_id %}
-          <strong>The last adapter sync for this device failed.</strong>
-          Its mirror and intent below may be stale — nothing new was synced or applied.
+          <strong>The last adapter link attempt for this device failed.</strong>
+          Its mirror and intent below may be stale, and new intent waits until a link is recorded.
         {% else %}
           <strong>This device isn't linked to the NSO adapter.</strong>
-          Managing it in NetBox couldn't onboard it to the adapter, so nothing below is being
-          mirrored, synced, or applied.
+          Nothing below is mirrored, synced, or applied until a link is recorded.
         {% endif %}
+        {% if link_status.pending %}The link runs again automatically.{% endif %}
         Last error: <em>{{ mgmt.adapter_link_error }}</em>
         <form method="post" class="mt-2"
               action="{% url 'plugins:netbox_nso_plugin:nsodevicemanagement_link_retry' mgmt.pk %}">
@@ -61,6 +61,14 @@
             <span class="mdi mdi-link-variant"></span> Retry adapter link
           </button>
         </form>
+      </div>
+    </div>
+  {% elif link_status.pending %}
+    <div class="alert alert-info d-flex align-items-center mb-3" role="status">
+      <span class="mdi mdi-link-variant me-2"></span>
+      <div>
+        <strong>Adapter link pending{% if link_status.retiring %}: retiring the previous device{% endif %}.</strong>
+        The latest change of this record is not linked to the adapter yet, so new intent waits.
       </div>
     </div>
   {% endif %}

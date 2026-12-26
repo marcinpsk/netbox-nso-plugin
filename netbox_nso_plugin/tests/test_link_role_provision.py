@@ -39,6 +39,7 @@ from netbox_nso_plugin.models import (
 )
 
 from ._authority_case import grant
+from ._link_case import mark_link_served
 from ._outbox_case import ReceiptAdapter, without_commit_drain
 from ._ownership_case import update_or_acquire_overlay
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
@@ -339,18 +340,16 @@ class TestProvisionForcePush(_CascadeFlushMixin, IntentPushResetMixin, Transacti
 
     def setUp(self):
         super().setUp()
-        with (
-            patch("netbox_nso_plugin.signals._sync_committed_scope_to_adapter"),
-            without_commit_drain(),
-            transaction.atomic(),
-        ):
+        with without_commit_drain(), transaction.atomic():
             _make_fixtures(self)
-            self.mgmt = NSODeviceManagement.objects.create(
-                device=self.dev_a,
-                nso_instance=self.inst,
-                nso_device_name=self.dev_a.name,
+            self.mgmt = mark_link_served(
+                NSODeviceManagement.objects.create(
+                    device=self.dev_a,
+                    nso_instance=self.inst,
+                    nso_device_name=self.dev_a.name,
+                    manage_description=True,
+                ),
                 adapter_device_id=self.dev_a.pk,
-                manage_description=True,
             )
             self.iface = Interface.objects.create(
                 device=self.dev_a, name="Gi1/1", type="1000base-t", description="to-peer"
