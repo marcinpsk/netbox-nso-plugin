@@ -16,7 +16,7 @@ from netbox_nso_plugin.link_runner import LinkResult, run_link
 from netbox_nso_plugin.models import NSODeviceManagement, NSOInstance, NSOLinkRetirement, NSOProvisionTombstone
 
 from ._link_adapter import LinkAdapter
-from ._link_case import deadline, make_device, make_instance, manage
+from ._link_case import Worker, deadline, make_device, make_instance, manage
 from ._outbox_case import wait_until_postgres_blocks
 from .mixins import IntentPushResetMixin, _CascadeFlushMixin
 
@@ -61,16 +61,13 @@ class Holder:
             raise self.error
 
 
-class PidWorker:
-    """Run *work* on its own connection after recording the backend pid; keep its result or error."""
+class PidWorker(Worker):
+    """A :class:`Worker` that records its backend pid before it runs *work*."""
 
     def __init__(self, work):
-        self.work = work
+        super().__init__(work)
         self.pid = None
         self.started = threading.Event()
-        self.result = None
-        self.error = None
-        self.thread = threading.Thread(target=self._run, daemon=True)
 
     def _run(self):
         try:
@@ -85,17 +82,11 @@ class PidWorker:
         finally:
             connection.close()
 
-    def start(self):
-        self.thread.start()
+    def start(self, case, *, release=()):
+        """Start the thread and wait for its pid. At *case* cleanup, set each *release* event, then join it."""
+        super().start(case, release=release)
         assert self.started.wait(10)
         return self
-
-    def wait_result(self, timeout: float = 30):
-        self.thread.join(timeout)
-        assert not self.thread.is_alive(), "the worker never finished"
-        if self.error is not None:
-            raise self.error
-        return self.result
 
 
 class _ConcurrencyCase(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
@@ -114,7 +105,7 @@ class TestClaimWaitsForAnEdit(_ConcurrencyCase):
             NSODeviceManagement.objects.filter(pk=row.pk).update(auto_apply=True)
 
         with Holder(edit):
-            worker = PidWorker(lambda: run_link(row.pk, deadline=deadline())).start()
+            worker = PidWorker(lambda: run_link(row.pk, deadline=deadline())).start(self)
             wait_until_postgres_blocks(worker.pid, "the link claim")
         self.assertEqual(worker.wait_result().result, LinkResult.LINKED)
         [request] = self.adapter.link_requests()
@@ -142,14 +133,14 @@ class TestInstanceTrigger(_ConcurrencyCase):
             return allocate()
 
         with patch.object(link_runner, "allocate_link_seq", side_effect=held_allocation):
-            claim = PidWorker(lambda: run_link(row.pk, deadline=deadline())).start()
+            claim = PidWorker(lambda: run_link(row.pk, deadline=deadline())).start(self, release=(release,))
             assert claimed.wait(15), "the claim never read the instance"
 
             def correct():
                 with transaction.atomic():
                     NSOInstance.objects.filter(pk=instance.pk).update(adapter_instance_id="corrected")
 
-            update = PidWorker(correct).start()
+            update = PidWorker(correct).start(self)
             wait_until_postgres_blocks(update.pid, "the instance id update")
             release.set()
             self.assertEqual(claim.wait_result().result, LinkResult.LINKED)
@@ -188,7 +179,7 @@ class TestOrphanRecheck(_ConcurrencyCase):
 
         with Holder(create):
             by_owner = link_runner.index_by_owner(self.adapter.inventory())
-            worker = PidWorker(lambda: link_runner._write_orphan_retirements(by_owner, deadline=deadline())).start()
+            worker = PidWorker(lambda: link_runner._write_orphan_retirements(by_owner, deadline=deadline())).start(self)
             wait_until_postgres_blocks(worker.pid, "the orphan re-check", locktype="advisory")
         self.assertEqual(worker.wait_result(), 0)
         self.assertFalse(NSOLinkRetirement.objects.exists())
@@ -221,10 +212,10 @@ class TestTombstoneLockOrder(_ConcurrencyCase):
             lock_device_intent_transaction(device.pk)
 
         with Holder(hold_device_lock):
-            sweep = PidWorker(lambda: sweep_provision_tombstones(earlier.provision_attempt_id)).start()
+            sweep = PidWorker(lambda: sweep_provision_tombstones(earlier.provision_attempt_id)).start(self)
             create = PidWorker(
                 lambda: onboard_candidate(device, self.instance, ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114")
-            ).start()
+            ).start(self)
             wait_until_postgres_blocks(sweep.pid, "the sweep", locktype="advisory")
             wait_until_postgres_blocks(create.pid, "the attempt creation", locktype="advisory")
             time.sleep(0.2)
@@ -252,7 +243,7 @@ class TestOpenAttemptPollLockOrder(_ConcurrencyCase):
         tombstone = NSOProvisionTombstone.objects.get(netbox_device_id=device.pk, state="open")
 
         with Holder(lambda: lock_device_intent_transaction(device.pk)):
-            poll = PidWorker(lambda: sweep_provision_tombstones(tombstone.provision_attempt_id)).start()
+            poll = PidWorker(lambda: sweep_provision_tombstones(tombstone.provision_attempt_id)).start(self)
             wait_until_postgres_blocks(poll.pid, "the open attempt poll", locktype="advisory")
         self.assertEqual(poll.wait_result(), (1, 0))
         self.assertEqual(NSOProvisionTombstone.objects.get(pk=tombstone.pk).state, "open")
@@ -278,7 +269,7 @@ class TestClaimsShareTheInstanceRow(_ConcurrencyCase):
             return allocate()
 
         with patch.object(link_runner, "allocate_link_seq", side_effect=held_once):
-            held = PidWorker(lambda: run_link(first.pk, deadline=deadline())).start()
+            held = PidWorker(lambda: run_link(first.pk, deadline=deadline())).start(self, release=(release,))
             assert claimed.wait(15), "the first claim never read the instance"
             try:
                 self.assertEqual(run_link(second.pk, deadline=deadline()).result, LinkResult.LINKED)

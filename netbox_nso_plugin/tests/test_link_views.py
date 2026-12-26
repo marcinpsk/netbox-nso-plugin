@@ -383,7 +383,7 @@ class TestRetryRecordFailure(_CascadeFlushMixin, TransactionTestCase):
             response = self.client.post(url)
             return response.status_code, _messages(response)
 
-        worker = Worker(retry).start()
+        worker = Worker(retry).start(self, release=(gate.release,))
         assert gate.entered.wait(10), "the Retry never reached the adapter"
         with HeldRowLock(self.row):
             gate.release.set()

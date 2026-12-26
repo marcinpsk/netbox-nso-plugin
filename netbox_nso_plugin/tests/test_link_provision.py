@@ -75,7 +75,7 @@ class TestProvisionInstanceIdentity(_ProvisionCase):
             return real(body)
 
         self.adapter._provision = held
-        worker = Worker(lambda: onboard_candidate(self.device, self.fresh, ned_id=NED)).start()
+        worker = Worker(lambda: onboard_candidate(self.device, self.fresh, ned_id=NED)).start(self, release=(release,))
         assert entered.wait(15), "the provision never reached the adapter"
         try:
             with self.assertRaises(IntegrityError), transaction.atomic():

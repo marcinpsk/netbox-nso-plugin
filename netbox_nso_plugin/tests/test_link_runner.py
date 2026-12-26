@@ -236,7 +236,7 @@ class TestRecord(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
     def _held_attempt(self):
         gate = Gate()
         self.adapter.before_apply = gate
-        worker = Worker(lambda: run_link(self.row.pk, deadline=deadline())).start()
+        worker = Worker(lambda: run_link(self.row.pk, deadline=deadline())).start(self, release=(gate.release,))
         assert gate.entered.wait(10), "the attempt never reached the adapter"
         return gate, worker
 
@@ -415,7 +415,7 @@ class TestRecord(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
                 cursor.execute("SET lock_timeout = '300ms'")
             return run_link(self.row.pk, deadline=deadline())
 
-        worker = Worker(attempt).start()
+        worker = Worker(attempt).start(self, release=(gate.release,))
         assert gate.entered.wait(10), "the attempt never reached the adapter"
         with HeldRowLock(self.row):
             gate.release.set()
@@ -438,7 +438,7 @@ class TestRecord(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):
                 cursor.execute("SET lock_timeout = '300ms'")
             return run_link(self.row.pk, deadline=deadline())
 
-        worker = Worker(attempt).start()
+        worker = Worker(attempt).start(self, release=(gate.release,))
         assert gate.entered.wait(10), "the attempt never reached the adapter"
         with HeldRowLock(self.row):
             gate.release.set()

@@ -142,9 +142,18 @@ class Worker:
         finally:
             connection.close()
 
-    def start(self):
+    def start(self, case, *, release=()):
+        """Start the thread. At *case* cleanup, set each *release* event, then join the thread."""
+        case.addCleanup(self._finish, release)
         self.thread.start()
         return self
+
+    def _finish(self, release=()):
+        """Set each *release* event, then wait for the thread, so that it cannot outlive its test."""
+        for event in release:
+            event.set()
+        self.thread.join(30)
+        assert not self.thread.is_alive(), "the worker never finished"
 
     def wait_result(self, timeout: float = 30):
         self.thread.join(timeout)

@@ -738,7 +738,7 @@ class TestFenceDuringTheRequest(_PassCase):
         link_runner.request_link(row.pk)
         gate = Gate()
         self.adapter.before_apply = gate
-        worker = Worker(lambda: run_link(row.pk, deadline=deadline())).start()
+        worker = Worker(lambda: run_link(row.pk, deadline=deadline())).start(self, release=(gate.release,))
         assert gate.entered.wait(10), "the link never reached the adapter"
         self.assertEqual(read(row, "store-b"), (SKIPPED_UNAVAILABLE, 0))
         gate.release.set()
