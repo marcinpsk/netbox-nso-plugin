@@ -8,7 +8,7 @@ import threading
 import time
 import unittest
 
-from django.db import IntegrityError, connection, transaction
+from django.db import IntegrityError, OperationalError, connection, transaction
 from django.test import SimpleTestCase, TransactionTestCase
 
 from netbox_nso_plugin import link_runner
@@ -51,7 +51,7 @@ class Holder:
     def __enter__(self):
         self.thread.start()
         if not self.ready.wait(15):
-            end_waiting_holder(self.thread, self.release, self.pid)
+            end_waiting_holder(self)
             raise AssertionError("the holder never finished its work")
         if self.error is not None:
             raise self.error
@@ -129,6 +129,8 @@ class TestHolderSetupTimeout(_ConcurrencyCase):
             with self.assertRaises(AssertionError):
                 blocked.__enter__()
             self.assertFalse(blocked.thread.is_alive(), "the waiting holder outlived its setup")
+            self.assertIsInstance(blocked.error, OperationalError)
+            self.assertIn("canceling statement due to user request", str(blocked.error))
 
     def test_a_transaction_holder(self):
         row = manage(make_device("hold", 2), instance=self.instance, name="hold-2")
@@ -137,6 +139,8 @@ class TestHolderSetupTimeout(_ConcurrencyCase):
             with self.assertRaises(AssertionError):
                 blocked.__enter__()
             self.assertFalse(blocked.thread.is_alive(), "the waiting holder outlived its setup")
+            self.assertIsInstance(blocked.error, OperationalError)
+            self.assertIn("canceling statement due to user request", str(blocked.error))
 
 
 class TestClaimWaitsForAnEdit(_ConcurrencyCase):
