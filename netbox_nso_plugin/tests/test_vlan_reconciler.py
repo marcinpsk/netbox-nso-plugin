@@ -1146,8 +1146,9 @@ class TestVlanReconciler(IntentPushResetMixin, TestCase):
         """
         from unittest.mock import patch
 
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.vlan_reconciler import reconcile_vlan_database
+
+        from ._outbox_case import deliver_now
 
         mark_link_served(self.management, adapter_device_id=42, source_epoch=None)
         rows = reconcile_vlan_database(
@@ -1159,7 +1160,7 @@ class TestVlanReconciler(IntentPushResetMixin, TestCase):
             content_update(row, status="accepted")
 
         with patch("netbox_nso_plugin.adapter_client.put_vlan_intent") as mock_put:
-            deliver("vlan", self.device.pk, 42)
+            deliver_now("vlan", self.device.pk, 42)
 
         pushed = {v["vlan_id"]: v["name"] for v in mock_put.call_args[0][1]}
         self.assertEqual(pushed[5], "", "the fabricated placeholder must not be pushed as a device VLAN name")
@@ -1169,8 +1170,9 @@ class TestVlanReconciler(IntentPushResetMixin, TestCase):
         """The suppression keys on the name being UNTOUCHED — a rename is real intent."""
         from unittest.mock import patch
 
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.vlan_reconciler import reconcile_vlan_database
+
+        from ._outbox_case import deliver_now
 
         mark_link_served(self.management, adapter_device_id=42, source_epoch=None)
         (row,) = reconcile_vlan_database(self.device, {"vlans": [{"vlan_id": 5, "name": ""}]})
@@ -1182,7 +1184,7 @@ class TestVlanReconciler(IntentPushResetMixin, TestCase):
         save_overlay_fixture(row, update_fields=["status"])
 
         with patch("netbox_nso_plugin.adapter_client.put_vlan_intent") as mock_put:
-            deliver("vlan", self.device.pk, 42)
+            deliver_now("vlan", self.device.pk, 42)
 
         self.assertEqual(
             mock_put.call_args[0][1], [{"vlan_id": 5, "name": "STORAGE", "accepted_at": row.accepted_at.isoformat()}]
@@ -2120,15 +2122,16 @@ class TestVlanWritePath(IntentPushResetMixin, TestCase):
     def test_push_builds_owned_snapshot_with_live_name(self):
         from unittest.mock import patch
 
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.signals import reset_intent_push_state
+
+        from ._outbox_case import deliver_now
 
         state = self._state(vid=2213, name="RENAMED", status="accepted", device_name="OLD")
         assert state.accepted_at is not None
         self._state(vid=10, name="MGMT", status="imported")  # not owned → excluded
         reset_intent_push_state()
         with patch("netbox_nso_plugin.adapter_client.put_vlan_intent") as mock_put:
-            deliver("vlan", self.device.pk, 77)
+            deliver_now("vlan", self.device.pk, 77)
         mock_put.assert_called_once()
         vlans = mock_put.call_args[0][1]
         assert vlans == [

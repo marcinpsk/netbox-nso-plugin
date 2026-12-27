@@ -519,14 +519,15 @@ class TestSviWritePath(IntentPushResetMixin, TestCase):
     def test_push_builds_owned_snapshot(self):
         from unittest.mock import patch
 
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.signals import reset_intent_push_state
+
+        from ._outbox_case import deliver_now
 
         self._state(name="Vlan100", vid=100, status="accepted")
         self._state(name="Vlan200", vid=200, status="imported")  # not owned → excluded
         reset_intent_push_state()
         with patch("netbox_nso_plugin.adapter_client.put_svi_intent") as mock_put:
-            deliver("svi", self.device.pk, 42)
+            deliver_now("svi", self.device.pk, 42)
         mock_put.assert_called_once()
         ifaces = mock_put.call_args[0][1]
         assert [i["interface_name"] for i in ifaces] == ["Vlan100"]
@@ -602,8 +603,9 @@ class TestSviWritePath(IntentPushResetMixin, TestCase):
         from ipam.models import VLAN, VLANGroup
 
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOVLANState
+
+        from ._outbox_case import deliver_now
 
         self._state(name="Vlan100", vid=100, status="accepted")
         group = VLANGroup.objects.create(name="Shared VLANs", slug="shared-snapshot-vlans")
@@ -621,7 +623,7 @@ class TestSviWritePath(IntentPushResetMixin, TestCase):
 
         with patch("netbox_nso_plugin.adapter_client.put_svi_intent") as mock_put:
             with self.assertRaises(AdapterError) as raised:
-                deliver("svi", self.device.pk, self.management.adapter_device_id)
+                deliver_now("svi", self.device.pk, self.management.adapter_device_id)
         mock_put.assert_not_called()
         self.assertEqual(raised.exception.code, "validation_error")
         self.assertEqual(raised.exception.detail, {"reason": "blocked_owned_row"})

@@ -2,7 +2,6 @@
 # Copyright (C) 2025 Marcin Zieba <marcinpsk@gmail.com>
 """Pytest configuration: mock the netbox package so unit tests run without a full NetBox install."""
 
-import hashlib
 import os
 import sys
 import types
@@ -75,20 +74,7 @@ def _isolated_test_db_name(base_name: str, worker_id: str | None) -> str:
     return f"{base_name[: 63 - len(suffix)]}{suffix}"
 
 
-def _isolated_redis_namespace(base_name: str, worker_id: str | None, run_uid: str | None) -> str:
-    """Return a Redis-safe namespace private to one pytest run and xdist worker."""
-    identity = f"{base_name}:{run_uid or f'pid-{os.getpid()}'}:{worker_id or 'main'}"
-    digest = hashlib.blake2s(identity.encode(), digest_size=8).hexdigest()
-    return f"nso-test-{digest}"
-
-
 _TEST_DB_BASE_NAME = os.environ.get("TEST_DB_NAME", "test_netbox_nso_plugin")
-_TEST_REDIS_NAMESPACE = _isolated_redis_namespace(
-    _TEST_DB_BASE_NAME,
-    os.environ.get("PYTEST_XDIST_WORKER"),
-    os.environ.get("PYTEST_XDIST_TESTRUNUID"),
-)
-os.environ["NETBOX_NSO_REDIS_KEY_NAMESPACE"] = _TEST_REDIS_NAMESPACE
 
 
 @pytest.fixture(scope="session")

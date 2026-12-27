@@ -501,7 +501,7 @@ class TestRefusalCallbackEndToEnd(BGPSettlementHelpers, BGPCaptureCase, LiveServ
                 [sys.executable, "-c", _REFUSAL_RESTART_WORKER, connection.settings_dict["NAME"], self.queue.name],
                 env={
                     **os.environ,
-                    "DJANGO_SETTINGS_MODULE": "netbox.settings",
+                    "DJANGO_SETTINGS_MODULE": "redis_isolated_settings",
                     "PYTHONPATH": os.pathsep.join(filter(None, sys.path)),
                 },
                 capture_output=True,

@@ -655,9 +655,10 @@ class TestBfdWritePath(IntentPushResetMixin, TestCase):
     def test_push_builds_owned_snapshot(self):
         from unittest.mock import patch
 
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOBFDInterfaceState
         from netbox_nso_plugin.signals import reset_intent_push_state
+
+        from ._outbox_case import deliver_now
 
         acquire_overlay(
             NSOBFDInterfaceState,
@@ -678,7 +679,7 @@ class TestBfdWritePath(IntentPushResetMixin, TestCase):
         )
         reset_intent_push_state()
         with patch("netbox_nso_plugin.adapter_client.put_bfd_intent") as mock_put:
-            deliver("bfd", self.device.pk, 88)
+            deliver_now("bfd", self.device.pk, 88)
         mock_put.assert_called_once()
         ifaces = mock_put.call_args[0][1]
         assert [i["interface_name"] for i in ifaces] == ["Port-channel1"]

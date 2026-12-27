@@ -48,8 +48,9 @@ class _FlexAlgoBase(IntentPushDeliveryMixin, TestCase):
 
 class TestPushIsisFlexAlgoIntent(_FlexAlgoBase):
     def test_push_builds_snapshot_from_accepted_states(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.models import NSOISISFlexAlgoState
+
+        from ._outbox_case import deliver_now
 
         mgmt = self._mgmt()
         acquire_overlay(
@@ -70,7 +71,7 @@ class TestPushIsisFlexAlgoIntent(_FlexAlgoBase):
         )
 
         with patch("netbox_nso_plugin.adapter_client.put_isis_flex_algo_intent") as mock_put:
-            deliver("isis_flex_algo", mgmt.device_id, mgmt.adapter_device_id)
+            deliver_now("isis_flex_algo", mgmt.device_id, mgmt.adapter_device_id)
 
         mock_put.assert_called_once()
         _, flex_algos = mock_put.call_args[0]

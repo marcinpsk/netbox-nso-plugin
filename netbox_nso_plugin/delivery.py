@@ -12,9 +12,9 @@ delivery is a logical operation the adapter admits, receipts and can replay.
 snapshots. The manual Apply authorizes the selected revisions. They carry no push sequence
 or receipt, and their root deletion identity is owned by ``switching_preparation``.
 
-The request mode (normal, store-only) is an argument of :func:`deliver`, never a property of
-a key: one scope is delivered both ways — SNMP normally on save and store-only from the
-resync, and static routes likewise.
+The request mode (normal, store-only) is an argument of :func:`send`, never a property of
+a key: one scope is delivered both ways (SNMP normally on save and store-only from the
+resync, and static routes likewise).
 """
 
 from __future__ import annotations
@@ -361,49 +361,3 @@ def send(
             raise ValueError("an intent delivery requires the link control sequence it was formed under")
         stack.enter_context(adapter_client.link_control_seq(link_control_seq))
         return signals._send_rendered(rendered, body)
-
-
-def deliver(key: str, device_id, adapter_device_id, *, mode: str = MODE_NORMAL, mark: bool = False):
-    """Render *key* for one device and send it straight away, outside the claim protocol."""
-    from . import adapter_client, drain
-    from .drain import SEND_DEADLINE
-    from .renderer_audit import RendererAuditBudgetExceeded, RendererAuditRepairFailed, audit_renderer_scopes
-
-    if key in direct_keys():
-        if mode != MODE_NORMAL or mark:
-            raise ValueError("switching preparation requires normal unmarked delivery")
-        response = drain.push_now(
-            device_id, key, force=True, deadline_at=drain._send_clock() + SEND_DEADLINE.total_seconds()
-        )
-        if response is None:
-            raise adapter_client.AdapterError("Switching preparation failed.", code="preparation_failed")
-        return response
-
-    try:
-        audit_renderer_scopes(
-            device_id,
-            (key,),
-            trigger="delivery.deliver",
-            pre_capture=True,
-            deadline=_monotonic() + SEND_DEADLINE.total_seconds(),
-        )
-    except (RendererAuditBudgetExceeded, RendererAuditRepairFailed) as exc:
-        raise adapter_client.AdapterError("Renderer audit failed.", code="renderer_audit_failed") from exc
-    from .models import LINK_READY, NSODeviceManagement
-
-    link_control_seq = (
-        NSODeviceManagement.objects.filter(LINK_READY, device_id=device_id, adapter_device_id=adapter_device_id)
-        .values_list("link_control_seq", flat=True)
-        .first()
-    )
-    if link_control_seq is None:
-        raise adapter_client.AdapterError("The adapter link of this device is not recorded.", code="link_not_ready")
-    rendered = render(key, device_id, adapter_device_id)
-    return send(
-        rendered,
-        rendered.payload,
-        mode=mode,
-        mark=mark,
-        link_control_seq=link_control_seq,
-        deadline_at=drain._send_clock() + SEND_DEADLINE.total_seconds(),
-    )

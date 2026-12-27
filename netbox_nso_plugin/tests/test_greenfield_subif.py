@@ -190,7 +190,9 @@ class TestGreenfieldSubinterfaceState(IntentPushResetMixin, TestCase):
 
     def test_bad_owned_tag_blocks_entire_snapshot_until_repaired(self):
         from netbox_nso_plugin.adapter_client import AdapterError
-        from netbox_nso_plugin.delivery import deliver, render
+        from netbox_nso_plugin.delivery import render
+
+        from ._outbox_case import deliver_now
 
         child = Interface.objects.create(device=self.device, name="ae99.7", type="virtual", parent=self.parent)
         state = acquire_overlay(
@@ -205,7 +207,7 @@ class TestGreenfieldSubinterfaceState(IntentPushResetMixin, TestCase):
         self.assertIn("dot1q_vlan", rendered.payload["blocked"][0])
         with patch("netbox_nso_plugin.adapter_client.put_subinterface_intent") as put:
             with self.assertRaisesRegex(AdapterError, "gf-sw01 ae99.7"):
-                deliver("subinterface", self.device.pk, self.mgmt.adapter_device_id)
+                deliver_now("subinterface", self.device.pk, self.mgmt.adapter_device_id)
             put.assert_not_called()
         NSOSubinterfaceState.objects.filter(pk=state.pk).update(dot1q_vlan=100)
         self.assertEqual(

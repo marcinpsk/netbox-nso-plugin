@@ -6,6 +6,8 @@ import os
 import sys
 import types
 
+import pytest
+
 # Each worker takes a private PostgreSQL test database on the shared dev instance, so the
 # worker count must not follow the core count of the host.
 MAX_PARALLEL_WORKERS = 16
@@ -106,7 +108,29 @@ def _inject_netbox_stubs():
             sys.modules[mod_name] = types.ModuleType(mod_name)
 
 
+def require_private_redis():
+    """Stop the run if the server can see a job or a cache key of this process."""
+    import django_rq
+    from django.conf import settings
+
+    namespace = getattr(settings, "TEST_REDIS_NAMESPACE", None)
+    if not namespace:
+        raise pytest.UsageError("Redis isolation is not in effect: run with the redis_isolated_settings module.")
+    for name in settings.RQ_QUEUES:
+        queue = django_rq.get_queue(name)
+        if namespace not in queue.key or namespace not in queue.job_class.key_for("any"):
+            raise pytest.UsageError(f"Redis isolation is not in effect: queue {name!r} is not private to this process.")
+    for alias, cache in settings.CACHES.items():
+        if cache["BACKEND"] != "django.core.cache.backends.locmem.LocMemCache":
+            raise pytest.UsageError(f"Redis isolation is not in effect: cache {alias!r} is not in process memory.")
+
+
 def pytest_configure(config):
-    """Inject netbox stubs before pytest-django loads Django settings."""
+    """Inject the NetBox stubs, or refuse settings whose jobs or cache keys the server can see."""
+    from django.conf import settings
+
     if _should_inject_netbox_stubs():
         _inject_netbox_stubs()
+    # The contract lane loads no Django settings, and the stub settings have no queues.
+    if settings.configured and hasattr(settings, "RQ_QUEUES"):
+        require_private_redis()

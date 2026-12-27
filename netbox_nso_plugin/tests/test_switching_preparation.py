@@ -1388,8 +1388,9 @@ class TestSwitchingRootPreparation(_CascadeFlushMixin, IntentPushResetMixin, Tra
         assert self.adapter.requests[-1]["body"]["deleted_roots"] == []
 
     def test_public_delivery_uses_the_same_pending_deletion_identity(self):
-        from netbox_nso_plugin.delivery import deliver
         from netbox_nso_plugin.renderer_writer import RendererMutationPlan, planned_delete, renderer_writes
+
+        from ._outbox_case import deliver_now
 
         deleted = self._bundle("Port-channel13")
         with renderer_writes(
@@ -1398,7 +1399,7 @@ class TestSwitchingRootPreparation(_CascadeFlushMixin, IntentPushResetMixin, Tra
             writer.delete(deleted)
         config, session = self.adapter.patches()
         with config, session:
-            answer = deliver("lacp", self.device.pk, self.management.adapter_device_id)
+            answer = deliver_now("lacp", self.device.pk, self.management.adapter_device_id)
         assert answer["status"] == "prepared"
         assert self.adapter.requests[-1]["body"]["deleted_roots"] == ["Port-channel13"]
 
