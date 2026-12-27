@@ -83,7 +83,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: marcinpsk/nso-adapter
-          ref: 9177ebde0e02f6c420782d7cdfe1ec4d44421c67
+          ref: 2e7dd5d826a1b4b725414e1612722ea5cd9a580c
           path: .o3c-adapter
           persist-credentials: false
 
@@ -277,7 +277,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: marcinpsk/nso-adapter
-          ref: 9177ebde0e02f6c420782d7cdfe1ec4d44421c67
+          ref: 2e7dd5d826a1b4b725414e1612722ea5cd9a580c
           path: refusal-adapter
           persist-credentials: false
 
