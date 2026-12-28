@@ -10,6 +10,7 @@ from django.test import SimpleTestCase
 from django.urls import reverse
 
 from netbox_nso_plugin.models import NSOInterfaceState
+from netbox_nso_plugin.refusal_protocol import MESSAGES, row_ref
 
 from ._adapter_http import make_apply_preview, make_response
 from ._bgp_settlement import BGPSettlementHelpers
@@ -17,7 +18,7 @@ from ._link_case import mark_link_served
 from ._manual_capture_case import post_apply
 from ._outbox_case import without_commit_drain
 from ._ownership_case import acquire_overlay
-from ._refusal_display import RefusalDisplayHelpers
+from ._refusal_display import EARLIER, RefusalDisplayHelpers, recorded_with
 from ._settlement_wire import job_wire
 from .test_apply_selector import _promoted
 from .test_durable_bgp_capture import BGPCaptureCase
@@ -48,7 +49,14 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
         return generation["refusals"][0]
 
     def interface_execution(
-        self, *, unavailable=False, matching=False, prior_status="accepted", disposition=None, prior_error=None
+        self,
+        *,
+        unavailable=False,
+        matching=False,
+        prior_status="accepted",
+        disposition=None,
+        prior_error=None,
+        recorded=None,
     ):
         with without_commit_drain(), transaction.atomic():
             self.management.manage_interfaces = True
@@ -78,6 +86,8 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
                 generation["carrier_job_result"].setdefault(
                     counter, dict.fromkeys(("in_sync", "apply_failed", "not_applied", "unavailable"), 0)
                 )
+        if recorded:
+            generation = recorded_with(generation, **recorded)
         self.settle(generation)
         from netbox_nso_plugin.lifecycle_fence import read_refresh
         from netbox_nso_plugin.template_content import _upsert_interface_states
@@ -106,6 +116,125 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
         response = self.client.get(reverse("dcim:device_nso", args=(self.device.pk,)))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, f"{cause['reason']}: {cause['message']}")
+
+    def test_a_refusal_with_an_earlier_text_settles_and_shows_the_present_text(self):
+        from netbox_nso_plugin.models import NSOApplyExecution
+
+        iface, row, generation = self.interface_execution(recorded=EARLIER)
+        execution = NSOApplyExecution.objects.get()
+        self.assertEqual(execution.consumption_state, "consumed")
+        self.assertEqual(execution.terminal_projection["row_outcomes"], generation["row_outcomes"])
+        self.assertEqual(generation["refusals"][0]["message"], EARLIER["message"])
+        entry = MESSAGES[generation["refusals"][0]["message_id"]]
+        self.assertEqual(row.status, "apply_failed")
+        self.assertEqual(row.last_apply_error["refusals"][0]["message"], entry.text)
+        # A second read of the same evidence agrees with the certificate of the first.
+        self.settle(copy.deepcopy(generation))
+        self.assertEqual(NSOApplyExecution.objects.get().consumption_state, "consumed")
+        detail = reverse("plugins-api:netbox_nso_plugin-api:nsointerfacestate-detail", args=(row.pk,))
+        for response in (
+            self.client.get(iface.get_absolute_url()),
+            self.client.get(reverse("dcim:device_nso", args=(self.device.pk,))),
+            self.category("interface", format="json"),
+            self.rest_client().get(detail),
+        ):
+            self.assertEqual(response.status_code, 200)
+            self.assertContains(response, f"{entry.reason}: {entry.text}")
+            self.assertNotContains(response, EARLIER["message"])
+
+    def test_a_text_error_of_an_earlier_release_shows_the_present_text(self):
+        from ._outbox_case import mirror_update
+
+        self.prepare()
+        generation = recorded_with(self.terminal(refused=1), **EARLIER)
+        self.settle(generation)
+        peer = self.owners[1]
+        mirror_update(peer, last_apply_error=f"{EARLIER['reason']}: {EARLIER['message']}")
+        payload = self.category("bgp", format="json").json()
+        shown = next(row for row in payload["peers"]["rows"] if row["pk"] == peer.pk)
+        self.assertEqual(shown["state"], "apply_failed")
+        self.assertIn("The device rejected a value", shown["refusal_text"])
+        self.assertNotIn(EARLIER["message"], str(payload))
+
+    def test_an_unknown_message_id_is_reported_for_its_own_interface_only(self):
+        from netbox_nso_plugin import adapter_client
+        from netbox_nso_plugin.refusal_display import INVALID
+        from netbox_nso_plugin.template_content import _upsert_interface_states
+
+        _iface, _row, generation = self.interface_execution()
+        cause = generation["row_outcomes"][0]["refusals"][0]
+        canary = "placeholder forged secret canary"
+        retired = {**cause, "message_id": "interface.retired-cause", "message": canary}
+        causes = {
+            "Ethernet2": [retired],
+            "Ethernet3": [{**cause, **EARLIER}],
+            "Ethernet4": [{**cause, **EARLIER}, retired],
+            "Ethernet5": [{**cause, "message_id": canary}, {"message": canary}, canary],
+            "Ethernet6": canary,
+        }
+        with without_commit_drain():
+            for name in causes:
+                Interface.objects.create(device=self.device, name=name, type="1000base-t")
+        original = self.adapter._handle
+
+        def handle(method, url, **kwargs):
+            if method == "GET" and url.endswith("/interfaces"):
+                return make_response(
+                    200,
+                    [
+                        {
+                            "name": name,
+                            "attrs": {
+                                "description": {
+                                    "nso_value": "placeholder",
+                                    "status": "apply_failed",
+                                    "last_apply_error": {"refusals": recorded},
+                                }
+                            },
+                        }
+                        for name, recorded in causes.items()
+                    ],
+                )
+            return original(method, url, **kwargs)
+
+        self.adapter._handle = handle
+        with without_commit_drain(), self.assertLogs("netbox_nso_plugin.refusal_display", "WARNING") as logged:
+            _upsert_interface_states(self.device, adapter_client.get_interfaces(1558))
+        unreadable = "Unreadable refusal evidence: interface %r, attribute 'description', message ids %s"
+        self.assertEqual(
+            [record.getMessage() for record in logged.records],
+            [
+                unreadable % ("Ethernet2", ["interface.retired-cause"]),
+                unreadable % ("Ethernet4", ["interface.retired-cause"]),
+                unreadable % ("Ethernet5", [None, None, None]),
+                unreadable % ("Ethernet6", [None]),
+            ],
+        )
+        stored = {row.interface.name: row.last_apply_error for row in NSOInterfaceState.objects.all()}
+        self.assertEqual(stored["Ethernet2"], {"refusals": [], "unreadable": 1})
+        self.assertEqual(stored["Ethernet3"], {"refusals": [cause]})
+        self.assertEqual(stored["Ethernet4"], {"refusals": [cause], "unreadable": 1})
+        self.assertEqual(stored["Ethernet5"], {"refusals": [], "unreadable": 3})
+        page = self.category("interface", format="json")
+        self.assertNotContains(page, canary)
+        rows = {row["iface"]["name"]: row["description"] for row in page.json()["rows"]}
+        present = f"{cause['reason']}: {cause['message']}"
+        self.assertEqual(
+            {name: rows[name]["refusal_text"] for name in causes},
+            {
+                "Ethernet2": INVALID,
+                "Ethernet3": present,
+                "Ethernet4": f"{present} | {INVALID}",
+                "Ethernet5": INVALID,
+                "Ethernet6": INVALID,
+            },
+        )
+        self.assertEqual({rows[name]["state"] for name in causes if name != "Ethernet3"}, {"apply_failed"})
+        mixed = NSOInterfaceState.objects.get(interface__name="Ethernet4")
+        detail = reverse("plugins-api:netbox_nso_plugin-api:nsointerfacestate-detail", args=(mixed.pk,))
+        for response in (self.client.get(mixed.interface.get_absolute_url()), self.rest_client().get(detail)):
+            self.assertContains(response, f"{present} | {INVALID}")
+            self.assertNotContains(response, canary)
 
     def test_interface_badge_shows_catalog_reason(self):
         iface, row, generation = self.interface_execution()
@@ -289,7 +418,7 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
         self.assertEqual(result["refusal_text"], f"{cause['reason']}: {cause['message']}")
         self.assertFalse(result["diff_available"])
         self.assertFalse(result["nothing_pending"])
-        for field in ("changes", "routing_changes", "total", "refusals"):
+        for field in ("changes", "routing_changes", "total", "refusal"):
             self.assertIn(field, result)
 
     def test_preview_unavailable_lacp_member_prevents_nothing_pending(self):
@@ -535,20 +664,159 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
                 self.category("interfaces"),
             ]
         self.assertNotIn(canary, "\n".join(captured.output))
+        cause = generation["refusals"][0]
         for response in responses:
             self.assertNotIn(canary, response.content.decode())
-        self.assertContains(responses[0], "invalid refusal evidence")
+        self.assertContains(responses[0], f"{cause['reason']}: {cause['message']}")
 
-    def test_forged_catalog_message_is_rejected(self):
-        iface, row, generation = self.interface_execution()
+    def test_an_interface_read_stores_only_the_text_of_the_installed_catalog(self):
+        import json
+
+        from core.models import ObjectChange
+
         canary = "placeholder-forged-secret-canary"
+        entry = MESSAGES["write-blocked"]
+        with without_commit_drain():
+            for name in ("Ethernet1", "Ethernet2"):
+                Interface.objects.create(device=self.device, name=name, type="1000base-t")
+
+        def recorded(name, message_id):
+            subject = row_ref("interface", "interface.description", (("interface", (name,)),))
+            return {
+                "family": "interface",
+                "row": {"subject": subject.subject, "key": subject.key},
+                "field": None,
+                "reason": entry.reason,
+                "message_id": message_id,
+                "message": canary,
+                "related": None,
+            }
+
+        interfaces = [
+            {
+                "name": name,
+                "attrs": {
+                    "description": {
+                        "nso_value": "placeholder",
+                        "status": "apply_failed",
+                        "last_apply_error": {
+                            "code": "refused",
+                            "message": canary,
+                            "refusals": [recorded(name, message_id)],
+                        },
+                    }
+                },
+            }
+            for name, message_id in (("Ethernet1", entry.id), ("Ethernet2", "interface.retired-cause"))
+        ]
+        documents = {
+            "interfaces-doc": {"device_id": 1558, "interfaces": interfaces},
+            "state": [],
+            "vlan-database": {"vlans": []},
+            **dict.fromkeys(
+                ("svi", "subinterface", "interface-ips", "interface-mtu", "switchport"), {"interfaces": []}
+            ),
+        }
+        original = self.adapter._handle
+
+        def handle(method, url, **kwargs):
+            endpoint = url.rsplit("/", 1)[-1]
+            if method == "GET" and endpoint in documents:
+                return make_response(200, documents[endpoint])
+            return original(method, url, **kwargs)
+
+        self.adapter._handle = handle
+        mark_link_served(self.management)
+        refresh = reverse("plugins:netbox_nso_plugin:nsodevicemanagement_refresh", args=(self.management.pk,))
+        self.assertEqual(self.client.post(refresh).status_code, 302)
+        self.assertIsNone(self.category("interface", refresh=1).context["adapter_error"])
+
+        self.management.refresh_from_db()
+        self.assertEqual(len(self.management.state_snapshot["interfaces"]), 2)
+        self.assertNotIn(canary, json.dumps(self.management.state_snapshot))
+        rows = {row.interface.name: row.last_apply_error for row in NSOInterfaceState.objects.all()}
+        self.assertEqual(
+            rows,
+            {
+                "Ethernet1": {"refusals": [{**recorded("Ethernet1", entry.id), "message": entry.text}]},
+                "Ethernet2": {"refusals": [], "unreadable": 1},
+            },
+        )
+        changes = [change.postchange_data for change in ObjectChange.objects.all()]
+        self.assertIn(rows["Ethernet1"], [data.get("last_apply_error") for data in changes if data])
+        self.assertNotIn(canary, json.dumps(changes))
+        shown = {
+            row["iface"]["name"]: row["description"] for row in self.category("interface", format="json").json()["rows"]
+        }
+        self.assertEqual(shown["Ethernet1"]["refusal_text"], f"{entry.reason}: {entry.text}")
+        self.assertEqual(shown["Ethernet2"]["refusal_text"], "invalid refusal evidence")
+
+    def test_a_defect_of_the_plugin_is_not_reported_as_a_malformed_response(self):
+        from unittest import mock
+
+        from netbox_nso_plugin import adapter_client, refusal_display
+
+        original = self.adapter._handle
+
+        def handle(method, url, **kwargs):
+            if method == "GET" and url.endswith("/interfaces"):
+                error = {"refusals": [{}]}
+                return make_response(
+                    200, [{"name": "Ethernet1", "attrs": {"description": {"last_apply_error": error}}}]
+                )
+            return original(method, url, **kwargs)
+
+        self.adapter._handle = handle
+        with mock.patch.object(refusal_display, "safe_projection", side_effect=RuntimeError("placeholder defect")):
+            with self.assertRaisesMessage(RuntimeError, "placeholder defect"):
+                adapter_client.get_interfaces(1558)
+
+    def test_a_failed_adapter_read_is_not_reported_as_an_unreachable_adapter(self):
         from netbox_nso_plugin import adapter_client
 
-        from ._outbox_case import mirror_update
+        malformed = [{"name": "Ethernet1", "attrs": ["description"]}]
+        documents = {"interfaces": malformed, "interfaces-doc": {"interfaces": malformed}}
+        original = self.adapter._handle
 
-        mirror_update(row, last_apply_error={})
-        forged = copy.deepcopy(generation["row_outcomes"][0]["refusals"][0])
-        forged["message"] = canary
+        def handle(method, url, **kwargs):
+            endpoint = url.rsplit("/", 1)[-1]
+            if method == "GET" and endpoint in documents:
+                return make_response(200, documents[endpoint])
+            if method == "GET" and endpoint == "1558":
+                return make_response(500, {"error": {"code": "internal_error", "message": "placeholder", "detail": {}}})
+            return original(method, url, **kwargs)
+
+        self.adapter._handle = handle
+        with self.assertRaisesMessage(adapter_client.AdapterError, "Adapter returned a malformed interface list."):
+            adapter_client.get_interfaces(1558)
+        for url, cause in (
+            (self.management.get_absolute_url(), "The NSO adapter returned an invalid response."),
+            (reverse("dcim:device_nso", args=(self.device.pk,)), "The NSO adapter request failed."),
+        ):
+            with self.subTest(url=url):
+                page = self.client.get(url)
+                self.assertContains(page, "Adapter data unavailable.")
+                self.assertContains(page, cause)
+                self.assertNotContains(page, "Adapter unreachable")
+
+    def test_an_interface_read_never_shows_the_text_of_the_response(self):
+        from netbox_nso_plugin import adapter_client
+        from netbox_nso_plugin.template_content import _upsert_interface_states
+
+        with without_commit_drain():
+            iface = Interface.objects.create(device=self.device, name="Ethernet1", type="1000base-t")
+        canary = "placeholder-forged-secret-canary"
+        entry = MESSAGES["write-blocked"]
+        subject = row_ref("interface", "interface.description", (("interface", (iface.name,)),))
+        forged = {
+            "family": "interface",
+            "row": {"subject": subject.subject, "key": subject.key},
+            "field": None,
+            "reason": entry.reason,
+            "message_id": entry.id,
+            "message": canary,
+            "related": None,
+        }
         original = self.adapter._handle
 
         def handle(method, url, **kwargs):
@@ -571,12 +839,13 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
             return original(method, url, **kwargs)
 
         self.adapter._handle = handle
-        with self.assertRaises(adapter_client.AdapterError) as raised:
-            adapter_client.get_interfaces(1558)
-        self.assertNotIn(canary, str(raised.exception))
-        self.assertEqual(raised.exception.code, "invalid_response")
+        with without_commit_drain():
+            _upsert_interface_states(self.device, adapter_client.get_interfaces(1558))
+        for response in (self.client.get(iface.get_absolute_url()), self.category("interface", format="json")):
+            self.assertNotIn(canary, response.content.decode())
+            self.assertContains(response, f"{entry.reason}: {entry.text}")
 
-    def test_interface_rest_rejects_forged_stored_refusal(self):
+    def test_interface_rest_never_shows_forged_stored_refusal(self):
         from ._outbox_case import mirror_update
 
         iface, row, generation = self.interface_execution()
@@ -598,7 +867,11 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
                     response = api.get(url)
                     self.assertEqual(response.status_code, 200, response.content)
                     self.assertNotIn("placeholder-forged-secret-canary", response.content.decode())
-                    self.assertContains(response, "invalid refusal evidence")
+                    # The message id gives the reason and the text; each other member must be valid.
+                    shown = f"{cause['reason']}: {cause['message']}"
+                    self.assertContains(
+                        response, shown if field in ("message", "reason") else "invalid refusal evidence"
+                    )
 
     def test_interface_rest_projects_correlated_refusal_over_replaced_json_error(self):
         from ._outbox_case import mirror_update
@@ -623,7 +896,7 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
                             projected["last_apply_error"]["message"], f"{cause['reason']}: {cause['message']}"
                         )
 
-    def test_management_rest_rejects_forged_cached_refusal(self):
+    def test_management_rest_never_shows_forged_cached_text(self):
         from ._outbox_case import mirror_update
 
         iface, row, generation = self.interface_execution()
@@ -645,7 +918,8 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
         )
         self.assertEqual(response.status_code, 200, response.content)
         self.assertNotIn("placeholder-forged-secret-canary", response.content.decode())
-        self.assertContains(response, "invalid refusal evidence")
+        cause = generation["refusals"][0]
+        self.assertContains(response, f"{cause['reason']}: {cause['message']}")
 
     def test_management_rest_drops_malformed_cached_snapshot_shapes(self):
         from ._outbox_case import mirror_update
@@ -886,8 +1160,8 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
 
     def test_structured_job_summary_ignores_free_form_error(self):
         self.prepare()
-        generation = self.terminal()
         canary = "placeholder-forged-secret-canary"
+        generation = recorded_with(self.terminal(), message=canary)
         job = {
             "device_id": self.management.adapter_device_id,
             "settle_seq": 1,
@@ -915,7 +1189,9 @@ class TestRefusalDisplay(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCapture
         response = self.client.get(reverse("plugins:netbox_nso_plugin:device_nso_jobs", args=(self.device.pk,)))
         self.assertEqual(response.status_code, 200)
         self.assertNotIn(canary, response.content.decode())
-        self.assertIn("commit not attempted", response.json()["jobs"][0]["refusal_summary"])
+        job = response.json()["jobs"][0]
+        self.assertIn("commit not attempted", job["refusal_summary"])
+        self.assertEqual(job["refusal"]["causes"][0]["message"], MESSAGES["write-blocked"].text)
 
     def test_all_category_grids_project_safe_refusal(self):
         from netbox_routing.models import ISISInstance, OSPFInstance

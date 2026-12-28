@@ -3,8 +3,11 @@
 """Project catalog evidence without device diagnostics or natural row keys."""
 
 import copy
+import logging
 
 from . import refusal_contract, refusal_protocol
+
+logger = logging.getLogger(__name__)
 
 INVALID = "invalid refusal evidence"
 UNAVAILABLE = "Execution unavailable; showing previous state."
@@ -15,14 +18,13 @@ _CAUSE_FIELDS = refusal_contract._CAUSE_ORDER
 
 
 def catalog_causes(causes):
-    """Revalidate each complete record and copy text from the installed catalog."""
+    """Check each complete record and give it the reason and text of the installed catalog."""
     if not isinstance(causes, list) or not causes:
         raise refusal_contract.ContractError("invalid catalog refusal")
     projected = []
     for cause in causes:
-        refusal_contract._cause(cause)
-        entry = refusal_protocol.MESSAGES[cause["message_id"]]
-        projected.append({**copy.deepcopy(cause), "reason": entry.reason, "message": entry.text})
+        present = refusal_contract._cause(cause)
+        projected.append({**copy.deepcopy(cause), "reason": present.reason, "message": present.message})
     return projected
 
 
@@ -49,10 +51,18 @@ def attributed_projection(causes):
         return safe_projection(None)
 
 
+def _stored_refusals(error):
+    """Project the refusals of a stored error, and say when the interface read left an unreadable one out."""
+    projected = safe_projection(error["refusals"])
+    if projected["valid"] and error.get("unreadable"):
+        projected.update(valid=False, text=f"{projected['text']} | {INVALID}")
+    return projected
+
+
 def stored_error_projection(error):
     """Replace structured diagnostics with validated catalog evidence."""
     if isinstance(error, dict) and "refusals" in error:
-        projected = safe_projection(error["refusals"])
+        projected = _stored_refusals(error)
         return {"refusals": projected["causes"], "message": projected["text"]}
     return error
 
@@ -368,7 +378,7 @@ def row_projection(row, interface=None):
     historical_refusal = None
     projection = {"refusal": None, "refusal_text": "", "advisory": "", "error": None, "error_history": False}
     if isinstance(error, dict) and "refusals" in error:
-        projection["refusal"] = safe_projection(error["refusals"])
+        projection["refusal"] = _stored_refusals(error)
     current = _current_snapshot(row)
     projection["execution_disposition"] = current[0].settlement_disposition if current else None
     # An acknowledged unknown outcome outranks a later unavailable settlement of the same acceptance.
@@ -539,21 +549,30 @@ def document_projection(result):
 
 
 def job_projection(job):
-    """Keep structured refusals outside the ordinary free-form error path."""
+    """Keep structured refusals outside the free-form error path, and replace the raw records by their projection."""
     result = job.get("result")
     if not isinstance(result, dict) or "row_outcomes" not in result:
         return job
     projected = document_projection(result)
-    safe = {**job, **projected, "refusal_summary": projected["summary"]}
+    safe = {
+        **_without_records(job),
+        **projected,
+        "refusal_summary": projected["summary"],
+        "result": _without_records(result),
+    }
     if projected["summary"]:
         safe["error"] = None
         safe["result"] = {
             key: value
-            for key, value in result.items()
-            if key in {"row_outcomes", "refusals", "settlement_owners", "commit_acknowledged"}
-            or key.endswith("_count_by_outcome")
+            for key, value in safe["result"].items()
+            if key in {"settlement_owners", "commit_acknowledged"} or key.endswith("_count_by_outcome")
         }
     return safe
+
+
+def _without_records(evidence):
+    """Drop the members that hold the stored reason and text of a refusal."""
+    return {key: value for key, value in evidence.items() if key not in {"row_outcomes", "refusals"}}
 
 
 def device_execution_summaries(management):
@@ -616,8 +635,30 @@ def settlement_stall_projection(management):
     return None
 
 
-def validate_interface_errors(interfaces):
-    """Reject forged catalog records at the interface HTTP boundary."""
+def _logged_id(record):
+    """Return the message id of an unreadable record only if it has the form of one: other text is foreign."""
+    try:
+        return refusal_protocol._identifier(record["message_id"], "message")
+    except (refusal_protocol.RefusalProtocolError, TypeError, KeyError):
+        return None
+
+
+def _catalog_error(records, interface, attribute):
+    """Keep the catalog form of each readable record, and count and log the others."""
+    records = records if isinstance(records, list) and records else [None]
+    projected = [(record, safe_projection([record])) for record in records]
+    error = {"refusals": [cause for _record, result in projected for cause in result["causes"]]}
+    unreadable = [_logged_id(record) for record, result in projected if not result["valid"]]
+    if unreadable:
+        error["unreadable"] = len(unreadable)
+        logger.warning(
+            "Unreadable refusal evidence: interface %r, attribute %r, message ids %s", interface, attribute, unreadable
+        )
+    return error
+
+
+def catalog_interface_errors(interfaces):
+    """Check the shape at the interface HTTP boundary and keep only the catalog records of each refusal."""
     if not isinstance(interfaces, list):
         return
     for interface in interfaces:
@@ -626,9 +667,9 @@ def validate_interface_errors(interfaces):
         attrs = interface.get("attrs") or {}
         if not isinstance(attrs, dict):
             raise refusal_contract.ContractError("invalid interface evidence")
-        for attr in attrs.values():
+        for name, attr in attrs.items():
             if not isinstance(attr, dict):
                 raise refusal_contract.ContractError("invalid interface evidence")
             error = attr.get("last_apply_error")
             if isinstance(error, dict) and "refusals" in error:
-                catalog_causes(error["refusals"])
+                attr["last_apply_error"] = _catalog_error(error["refusals"], interface.get("name"), name)

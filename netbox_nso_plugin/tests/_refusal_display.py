@@ -2,9 +2,24 @@
 # Copyright (C) 2026 Marcin Zieba
 """Share authenticated refusal display requests between capture test cases."""
 
+import copy
+
 from django.urls import reverse
 
 from ._adapter_http import make_apply_preview, make_response
+
+# The members of a cause that an adapter recorded with an earlier release of the refusal catalog.
+EARLIER = {"reason": "unreadable-state", "message": "The text of an earlier catalog."}
+
+
+def recorded_with(generation, **members):
+    """Return the terminal evidence with these members in each of its recorded causes."""
+    recorded = copy.deepcopy(generation)
+    result = recorded["carrier_job_result"]
+    for holder in (recorded, result, *recorded["row_outcomes"], *result["row_outcomes"]):
+        for cause in holder["refusals"]:
+            cause.update(members)
+    return recorded
 
 
 class RefusalDisplayHelpers:

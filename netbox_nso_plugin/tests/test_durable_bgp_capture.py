@@ -139,17 +139,28 @@ class BGPCaptureCase(_CascadeFlushMixin, IntentPushResetMixin, TransactionTestCa
             transport.start()
             self.addCleanup(transport.stop)
         self.stamp = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
-        self.prior_attempt = NSOApplyAttempt.objects.create(management=self.management)
         with without_commit_drain(), transaction.atomic():
             rir = RIR.objects.create(name="Placeholder private ASNs", slug="placeholder-private-asns", is_private=True)
             self.asn = ASN.objects.create(asn=64512, rir=rir)
             self.remote_asn = ASN.objects.create(asn=64513, rir=rir)
+        self._add_router()
+
+    def _add_router(self):
+        self.prior_attempt = NSOApplyAttempt.objects.create(management=self.management)
+        with without_commit_drain(), transaction.atomic():
             self.router = BGPRouter.objects.create(
                 assigned_object_type=ContentType.objects.get_for_model(Device),
                 assigned_object_id=self.device.pk,
                 asn=self.asn,
                 router_id="198.18.0.1",
             )
+
+    def use_device(self, tag, adapter_device_id):
+        """Point the fixture at a further managed device with its own router."""
+        self.device, self.management = make_managed(tag, adapter_device_id)
+        self.management.manage_bgp = True
+        self.management.save(update_fields=("manage_bgp",))
+        self._add_router()
 
     def _stop_adapter(self):
         self.server.shutdown()

@@ -6903,7 +6903,6 @@ class NSOApplyPreviewView(AuthorizedView):
                 "generation_id": generation_id,
                 "document_digest": document_digest,
                 "preview_status": preview_status,
-                "refusals": preview_refusals,
                 "refusal": preview_projection,
                 "refusal_text": preview_projection["text"] if preview_projection else "",
                 "diff_error": diff_error,

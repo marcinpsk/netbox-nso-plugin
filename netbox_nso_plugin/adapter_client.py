@@ -532,7 +532,9 @@ _PUBLIC_ERROR_DEFAULT = "The NSO adapter request failed. See the server log."
 
 
 def public_error_message(error: AdapterError) -> str:
-    """Map an adapter failure code to fixed text that is safe for HTTP responses."""
+    """Return response-safe text: the job with invalid evidence, or the fixed text of the failure code."""
+    if isinstance(error, InvalidJobEvidence) and type(error.job_id) is int and error.job_id > 0:
+        return f"The execution evidence of adapter job {error.job_id} is not valid."
     return _PUBLIC_ERROR_MESSAGES.get(error.code, _PUBLIC_ERROR_DEFAULT)
 
 
@@ -1042,18 +1044,18 @@ def get_intent_receipts(*, device_id: int | None = None, section: str | None = N
 def get_interfaces(adapter_device_id):
     """GET /api/v1/devices/{id}/interfaces."""
     interfaces = _request("GET", f"/api/v1/devices/{adapter_device_id}/interfaces")
-    _validate_interface_errors(interfaces)
+    _catalog_interface_errors(interfaces)
     return interfaces
 
 
-def _validate_interface_errors(interfaces):
+def _catalog_interface_errors(interfaces):
     from .refusal_contract import ContractError
-    from .refusal_display import validate_interface_errors
+    from .refusal_display import catalog_interface_errors
 
     try:
-        validate_interface_errors(interfaces)
-    except (ContractError, TypeError, ValueError, KeyError):
-        raise AdapterError("Adapter returned invalid refusal evidence.", code="invalid_response") from None
+        catalog_interface_errors(interfaces)
+    except ContractError:
+        raise AdapterError("Adapter returned a malformed interface list.", code="invalid_response") from None
 
 
 def get_lag_config(adapter_device_id: int) -> dict:
@@ -1245,7 +1247,7 @@ def get_interfaces_doc(adapter_device_id: int) -> dict:
         document = _document(
             _request("GET", f"/api/v1/devices/{adapter_device_id}/interfaces-doc"), "interfaces document"
         )
-        _validate_interface_errors(document.get("interfaces"))
+        _catalog_interface_errors(document.get("interfaces"))
         return document
     except AdapterError as exc:
         if exc.code in ("404", "route_not_found"):
