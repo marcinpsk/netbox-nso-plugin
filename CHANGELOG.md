@@ -2,6 +2,70 @@
 
 <!-- version list -->
 
+## v1.20.1 (2026-12-28)
+
+### Bug Fixes
+
+- **refusal**: Log an unreadable refusal and keep the readable ones
+  ([`47dbde0`](https://github.com/marcinpsk/netbox-nso-plugin/commit/47dbde0deb22a2977742b784e200fe6e9b3f4109))
+
+- **refusal**: Show stored refusals with the installed catalog
+  ([`bc2ae1d`](https://github.com/marcinpsk/netbox-nso-plugin/commit/bc2ae1d975296b7b2698ac7ef931ed044ece6dcc))
+
+- **refusal**: Store catalog text only and name the job with invalid evidence
+  ([`8839224`](https://github.com/marcinpsk/netbox-nso-plugin/commit/8839224a311c4da826dfda2e4b33bd32a0c54761))
+
+### Chores
+
+- **deps**: Bump sqlparse from 0.6.0 to 0.6.1
+  ([`f7a9aa8`](https://github.com/marcinpsk/netbox-nso-plugin/commit/f7a9aa844364dae987892e25416fa22d23ad950e))
+
+- **deps**: Bump the python-minor-patch group with 2 updates
+  ([`5ae6553`](https://github.com/marcinpsk/netbox-nso-plugin/commit/5ae6553d1411f5d90eba92f4e344384320e3cb08))
+
+- **refusal**: Sync the refusal catalog with two ownership messages
+  ([`d1915da`](https://github.com/marcinpsk/netbox-nso-plugin/commit/d1915da0dcd15a58065351a8678a9ab343c64ab6))
+
+### Continuous Integration
+
+- Pin the joined adapter to 9177ebd
+  ([`3ee0b8d`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3ee0b8d28b4d67ccce1438f9a71257f2e400de05))
+
+### Refactoring
+
+- **delivery**: Delete delivery.deliver, which no production code calls
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`b49efd8`](https://github.com/marcinpsk/netbox-nso-plugin/commit/b49efd8b9e94529e8e3b35dbb43e7782552f7ce7))
+
+### Testing
+
+- Keep test jobs and cache keys away from the server
+  ([#1954](https://github.com/marcinpsk/netbox-nso-plugin/pull/1954),
+  [`db9bb2a`](https://github.com/marcinpsk/netbox-nso-plugin/commit/db9bb2a9cc5c450ebcbb8da36f5853a9ac88a58b))
+
+- Keep test workers out of the worker lists of the server
+  ([#1954](https://github.com/marcinpsk/netbox-nso-plugin/pull/1954),
+  [`5e402f6`](https://github.com/marcinpsk/netbox-nso-plugin/commit/5e402f647e310bfef5861635a6f67b7cc4624b3a))
+
+- **delivery**: Require the dripping response to start in the direct delivery test
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`1a0abbc`](https://github.com/marcinpsk/netbox-nso-plugin/commit/1a0abbcac291e1b22e9a9c739e0b4bcc3f4846cb))
+
+- **delivery**: Start the deliver_now send budget after the audit and the render
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`3029e00`](https://github.com/marcinpsk/netbox-nso-plugin/commit/3029e00478a40d633449560397dec5a676867477))
+
+- **delivery**: State that a direct key's send budget includes its preparation
+  ([#1930](https://github.com/marcinpsk/netbox-nso-plugin/pull/1930),
+  [`77886cd`](https://github.com/marcinpsk/netbox-nso-plugin/commit/77886cd59a9d8b6e7cf70e181e732cbacba57998))
+
+- **joined**: Pin the adapter that identifies stored refusals by message id
+  ([`73cbdd1`](https://github.com/marcinpsk/netbox-nso-plugin/commit/73cbdd14cb1347398eb1a30ff603128b5b4353b3))
+
+- **redis**: Write the replacement before the stale-key cleanup runs
+  ([`045cd6c`](https://github.com/marcinpsk/netbox-nso-plugin/commit/045cd6cf13088f2ba2dc5b5ddf31649fc16b79b8))
+
+
 ## v1.20.0 (2026-12-26)
 
 ### Bug Fixes
