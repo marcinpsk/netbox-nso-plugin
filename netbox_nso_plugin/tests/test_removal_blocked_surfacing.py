@@ -107,14 +107,18 @@ def _removal_job(job_id, scope, status, updated="2026-07-10T07:00:00Z", context=
 
 def _served(jobs):
     """The device-jobs listing adds each job's per-scope outcome counts."""
-    return [
-        {
-            **job,
-            "outcome_counts": [],
-            **(_EMPTY_REFUSAL_PROJECTION if job.get("row_outcomes") is not None else {}),
-        }
-        for job in jobs
-    ]
+    return [{**_served_job(job), "outcome_counts": []} for job in jobs]
+
+
+def _served_job(job):
+    """The projection of a job replaces its raw records."""
+    if job.get("row_outcomes") is None:
+        return job
+    return {**_without_records(job), "result": _without_records(job["result"]), **_EMPTY_REFUSAL_PROJECTION}
+
+
+def _without_records(evidence):
+    return {key: value for key, value in evidence.items() if key not in ("row_outcomes", "refusals")}
 
 
 def _device_generations():
@@ -353,7 +357,7 @@ class TestDeviceJobsBlockedRemovals(BlockedRemovalTestBase):
                 )
                 self.assertEqual(data["jobs"], _served(jobs))
                 self.assertEqual(data["running"], running)
-                self.assertEqual(data["last"], {**blocked, **_EMPTY_REFUSAL_PROJECTION})
+                self.assertEqual(data["last"], _served_job(blocked))
                 self.assertEqual(data["blocked_removals"][0]["job_id"], blocked["id"])
                 self.assertEqual(data["residue_removals"][0]["job_id"], residue["id"])
 
@@ -369,7 +373,7 @@ class TestDeviceJobsBlockedRemovals(BlockedRemovalTestBase):
         self.assertEqual(data["apply_state_error"], "The NSO adapter request failed. See the server log.")
         self.assertEqual(data["jobs"], _served(jobs))
         self.assertEqual(data["running"], running)
-        self.assertEqual(data["last"], {**blocked, **_EMPTY_REFUSAL_PROJECTION})
+        self.assertEqual(data["last"], _served_job(blocked))
         self.assertEqual(data["blocked_removals"][0]["job_id"], blocked["id"])
         self.assertEqual(data["residue_removals"][0]["job_id"], residue["id"])
 
@@ -396,7 +400,7 @@ class TestDeviceJobsBlockedRemovals(BlockedRemovalTestBase):
         )
         self.assertEqual(data["jobs"], _served(jobs))
         self.assertEqual(data["running"], running)
-        self.assertEqual(data["last"], {**blocked, **_EMPTY_REFUSAL_PROJECTION})
+        self.assertEqual(data["last"], _served_job(blocked))
         self.assertEqual(data["blocked_removals"][0]["job_id"], blocked["id"])
         self.assertEqual(data["residue_removals"][0]["job_id"], residue["id"])
 
@@ -513,7 +517,7 @@ class TestDeviceJobsBlockedRemovals(BlockedRemovalTestBase):
             expected_status=502,
         )
 
-        self.assertEqual(data["error"], "The NSO adapter returned an invalid response. See the server log.")
+        self.assertEqual(data["error"], "The execution evidence of adapter job 501 is not valid.")
 
     def test_a_non_integer_job_id_is_rejected(self):
         with patch("netbox_nso_plugin.adapter_client._resolve_config", return_value=_ADAPTER_CFG):

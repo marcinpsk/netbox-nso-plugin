@@ -59,7 +59,7 @@
           {% if result.preflight.baseline_refused %}<p class="text-danger small">Baseline refused: {{ result.preflight.baseline_refused|join:", " }}.</p>{% endif %}
           {% if result.preflight.cross_stream %}<p class="text-danger small">Cross-stream refusal: {{ result.preflight.cross_stream|join:", " }}.</p>{% endif %}
           {% if result.preflight.context_disturbed %}<p class="text-danger small">Shared context changed: {{ result.preflight.context_disturbed|join:", " }}.</p>{% endif %}
-          <ul class="small" data-intend-refusals>{% for refusal in result.preflight.refusals %}<li>{{ refusal.family }} {{ refusal.row.subject }} {{ refusal.row.key }}, field {{ refusal.field }}: {{ refusal.message }} ({{ refusal.reason }})</li>{% endfor %}</ul>
+          <ul class="small" data-intend-refusals>{% for refusal in result.refusals %}<li>{{ refusal.family }} {{ refusal.row.subject }} {{ refusal.row.key }}, field {{ refusal.field }}: {{ refusal.message }} ({{ refusal.reason }})</li>{% endfor %}</ul>
           {% for format, diff in result.preflight.diffs.items %}
             {% if diff %}<div class="card mb-3"><h6 class="card-header">{% if format == 'cli' %}CLI{% else %}{{ format|title }}{% endif %} diff</h6><div class="card-body overflow-auto"><pre class="mb-0">{{ diff }}</pre></div></div>{% endif %}
           {% endfor %}

@@ -15,6 +15,7 @@ from netbox_nso_plugin.models import (
     NSOOwnershipAcquisition,
     NSOOwnershipManifest,
 )
+from netbox_nso_plugin.refusal_protocol import MESSAGES
 
 from ._adapter_http import make_apply_preflight, make_response
 from ._authority_case import grant, operator
@@ -586,6 +587,17 @@ class TestIntendJunosView(IntendViewFixture, IntentPushResetMixin, TestCase):
         self.assertNotContains(response, "Confirm Intend")
         self.assertEqual(self.bookkeeping(), before)
         self.assertFalse(NSOInterfaceIPState.objects.exists())
+
+    def test_the_preview_shows_the_refusal_text_of_the_installed_catalog(self):
+        from ipam.models import IPAddress
+
+        interface = Interface.objects.create(device=self.device, name="me0", type="1000base-t")
+        address = IPAddress.objects.create(address="198.18.0.1/24", assigned_object=interface)
+        data = self.selection("ip", address)
+        self.adapter.refusal_text = "The text of an earlier catalog."
+        response = self.preview(data)
+        self.assertContains(response, MESSAGES["write-blocked"].text)
+        self.assertNotContains(response, self.adapter.refusal_text)
 
 
 class TestIntendDelivery(IntendViewFixture, _CascadeFlushMixin, IntentPushResetMixin, TransactionTestCase):

@@ -80,7 +80,7 @@
       {% if adapter_error_code == 'not_found' %}
         <div>This device is no longer in the adapter — it may need re-onboarding. <em>{{ adapter_error }}</em></div>
       {% else %}
-        <div>Adapter unreachable — showing cached data. <em>{{ adapter_error }}</em></div>
+        <div>Adapter data unavailable. Cached data is shown. <em>{{ adapter_error }}</em></div>
       {% endif %}
     </div>
   {% endif %}
@@ -493,7 +493,7 @@
     }
     function render(d) {
       if (d.error) {
-        box.innerHTML = '<div class="alert alert-warning mb-0 py-2"><span class="mdi mdi-alert-outline me-1"></span>Adapter unreachable: ' + esc(d.error) + '</div>';
+        box.innerHTML = '<div class="alert alert-warning mb-0 py-2"><span class="mdi mdi-alert-outline me-1"></span>Job status unavailable: ' + esc(d.error) + '</div>';
         return;
       }
       if (!d.onboarded) { box.innerHTML = ''; return; }

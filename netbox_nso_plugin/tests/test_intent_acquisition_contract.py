@@ -63,6 +63,8 @@ def native_selection(scope, native, **options):
 class JunosPhysicalIPAdapter(IntendAdapter):
     """Return the attributed Junos physical-interface IP refusal over HTTP."""
 
+    refusal_text = MESSAGES["write-blocked"].text
+
     def _handle(self, method, url, **kwargs):
         if not url.endswith("/actions/apply-preflight"):
             return super()._handle(method, url, **kwargs)
@@ -90,7 +92,7 @@ class JunosPhysicalIPAdapter(IntendAdapter):
             "field": "interface.ip.v4",
             "reason": catalog.reason,
             "message_id": catalog.id,
-            "message": catalog.text,
+            "message": self.refusal_text,
             "related": None,
             "logical_rows": [
                 {

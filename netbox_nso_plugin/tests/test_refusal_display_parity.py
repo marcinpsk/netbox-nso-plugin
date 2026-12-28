@@ -235,7 +235,7 @@ class TestOwnerDisplayParity(RefusalDisplayHelpers, BGPSettlementHelpers, BGPCap
                     counter, dict.fromkeys(("in_sync", "apply_failed", "not_applied", "unavailable"), 0)
                 )
         if scenario == "invalid_evidence":
-            generation["row_outcomes"][0]["refusals"][0]["message"] = CANARY
+            generation["row_outcomes"][0]["refusals"][0]["message_id"] = CANARY
         execution = models.NSOApplyExecution.objects.create(
             attempt=self.attempt,
             management=self.management,

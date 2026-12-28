@@ -2410,9 +2410,12 @@ class TestNSOApplyPreviewView(ViewTestBase):
         for status in ("refused", "unavailable", "error"):
             with self.subTest(status=status):
                 refusals = refused_bgp_result()["refusals"] if status == "refused" else []
-                data = self._get_diff_preview({}, status=status, refusals=refusals)
+                present = [cause["message"] for cause in refusals]
+                recorded = [{**cause, "message": "The text of an earlier catalog."} for cause in refusals]
+                data = self._get_diff_preview({}, status=status, refusals=recorded)
                 self.assertEqual(data["preview_status"], status)
-                self.assertEqual(data["refusals"], refusals)
+                self.assertEqual([cause["message"] for cause in (data["refusal"] or {}).get("causes", [])], present)
+                self.assertNotIn("The text of an earlier catalog.", str(data))
                 self.assertFalse(data["diff_available"])
                 self.assertFalse(data["nothing_pending"])
 

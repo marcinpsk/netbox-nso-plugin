@@ -72,12 +72,27 @@ def test_execution_rejects_inconsistent_complete_evidence(mutation):
         refusal_contract.validate_result(result, sections=("bgp",))
 
 
-def test_catalog_message_cannot_carry_untrusted_response_text():
+@pytest.mark.parametrize("member", ["message_id", "field", "family"])
+def test_an_unreadable_refusal_does_not_echo_untrusted_response_text(member):
     result = refused_bgp_result()
-    result["refusals"][0]["message"] = "placeholder-secret-canary"
+    result["refusals"][0][member] = "placeholder-secret-canary"
     with pytest.raises(refusal_contract.ContractError) as caught:
         refusal_contract.validate_result(result, sections=("bgp",))
     assert "placeholder-secret-canary" not in str(caught.value)
+
+
+@pytest.mark.parametrize("member", ["message", "reason"])
+def test_a_recorded_text_is_accepted_and_never_shown(member):
+    from netbox_nso_plugin.refusal_display import document_projection, job_projection
+
+    present = refused_bgp_result()
+    result = copy.deepcopy(present)
+    for cause in result["refusals"] + result["row_outcomes"][0]["refusals"]:
+        cause[member] = "placeholder-secret-canary"
+    refusal_contract.validate_result(result, sections=("bgp",))
+    assert document_projection(result) == document_projection(present)
+    job = {"id": 23, "result": result, "row_outcomes": result["row_outcomes"], "refusals": result["refusals"]}
+    assert "placeholder-secret-canary" not in str(job_projection(job))
 
 
 def test_job_evidence_rejects_an_unknown_stream_even_with_matching_counts():
